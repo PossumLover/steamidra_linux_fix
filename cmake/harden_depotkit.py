@@ -472,8 +472,8 @@ CHUNK_REUSE_HELPER = """// """ + CHUNK_REUSE_MARKER + """ of an existing file.
 // uncompressed data, so a match means those bytes are already correct and only the other
 // chunks need the CDN. Chunks never overlap, so the downloads cannot disturb what is kept.
 //
-// Sizes the file to the manifest first. Shrinking drops only a tail no chunk lives in;
-// growing pads with zeros, which matches only all-zero chunks, and those are correct.
+// Read-only: nothing is resized here, so a cancel mid-check leaves the old install as it
+// was. Opens the path exactly as openFileSlot() does, so both reach the same file.
 // Returns the bytes kept; have[i] != 0 marks chunk i as already in place.
 uint64_t probeExistingChunks(const std::string &path, const FileInfo &f, std::vector<char> &have,
                              const Control *ctrl)
@@ -482,19 +482,13 @@ uint64_t probeExistingChunks(const std::string &path, const FileInfo &f, std::ve
     have.assign(f.chunks.size(), 0);
     if (f.chunks.empty())
         return 0;
-    // Paths are UTF-8 (manifest names); u8string keeps them intact on Windows too.
-    const fs::path fsPath(std::u8string(path.begin(), path.end()));
+    const fs::path fsPath(path);
     std::error_code ec;
     if (!fs::is_regular_file(fsPath, ec) || ec)
         return 0;
     const uint64_t onDisk = fs::file_size(fsPath, ec);
     if (ec)
         return 0;
-    if (onDisk != f.size) {
-        fs::resize_file(fsPath, f.size, ec);
-        if (ec)
-            return 0;
-    }
     std::ifstream in(fsPath, std::ios::binary);
     if (!in)
         return 0;
@@ -512,7 +506,9 @@ uint64_t probeExistingChunks(const std::string &path, const FileInfo &f, std::ve
         if (ctrl && ctrl->cancelled.load())
             break;
         const ChunkInfo &ch = f.chunks[i];
-        if (ch.sha.size() != 20 || ch.offset > f.size || ch.uncompressed > f.size - ch.offset)
+        // A chunk past the end of the old file (or of the new one) is fetched.
+        if (ch.sha.size() != 20 || ch.offset > f.size || ch.uncompressed > f.size - ch.offset
+            || ch.offset > onDisk || ch.uncompressed > onDisk - ch.offset)
             continue;
         buf.resize(ch.uncompressed);
         in.clear();
@@ -535,20 +531,61 @@ uint64_t probeExistingChunks(const std::string &path, const FileInfo &f, std::ve
     return kept;
 }
 
+/** True when the chunks tile [0, size) exactly: no gap a per-chunk check could miss. */
+bool chunksCoverFile(const FileInfo &f)
+{
+    if (f.chunks.empty())
+        return false;
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    spans.reserve(f.chunks.size());
+    for (const auto &ch : f.chunks)
+        spans.emplace_back(ch.offset, ch.uncompressed);
+    std::sort(spans.begin(), spans.end());
+    uint64_t at = 0;
+    for (const auto &[offset, length] : spans) {
+        if (offset != at)
+            return false;
+        at += length;
+    }
+    return at == f.size;
+}
+
+/** Trim or extend a file whose every chunk is in place to the manifest size. */
+bool sizeKeptFile(const std::string &path, uint64_t size)
+{
+    std::error_code ec;
+    const std::filesystem::path fsPath(path);
+    const uint64_t onDisk = std::filesystem::file_size(fsPath, ec);
+    if (ec)
+        return false;
+    if (onDisk != size)
+        std::filesystem::resize_file(fsPath, size, ec);
+    return !ec;
+}
+
 """
 
 CHUNK_REUSE_PLAN_OLD = """                if (fileLooksComplete(path, f.size, f.contentHash, req->validate != 0)) {"""
 CHUNK_REUSE_PLAN_NEW = """                // """ + CHUNK_REUSE_MARKER + """: one read of the file both decides
-                // whether it is complete and which chunks still need the CDN.
+                // whether it is complete and which chunks still need the CDN. Only for a path
+                // no earlier depot of this run claimed (two depots writing one path cannot
+                // both keep their own view of it) and chunks that tile the whole file.
                 std::vector<char> haveChunk;
-                const bool probeChunks = req->validate != 0 && !f.chunks.empty();
+                const bool firstClaim = reusePlannedPaths.insert(path).second;
+                const bool probeChunks =
+                    req->validate != 0 && firstClaim && chunksCoverFile(f);
                 const uint64_t keptBytes =
                     probeChunks ? probeExistingChunks(path, f, haveChunk, ctrl) : 0;
                 if (ctrl && ctrl->cancelled.load())
                     return DEPOTKIT_ERR_CANCELLED;
-                const bool allChunksKept =
+                bool allChunksKept =
                     probeChunks
                     && std::all_of(haveChunk.begin(), haveChunk.end(), [](char c) { return c != 0; });
+                // No worker opens a fully kept file, so trim a longer old one here.
+                if (allChunksKept && !sizeKeptFile(path, f.size)) {
+                    allChunksKept = false;
+                    std::fill(haveChunk.begin(), haveChunk.end(), 0);
+                }
                 if (allChunksKept
                     || (!probeChunks
                         && fileLooksComplete(path, f.size, f.contentHash, req->validate != 0))) {"""
@@ -557,12 +594,35 @@ CHUNK_REUSE_QUEUE_OLD = """                for (const auto &ch : f.chunks) {
                     WorkItem w;"""
 CHUNK_REUSE_QUEUE_NEW = """                // Kept chunks count as done for the planning bar, but stay out of totalBytes:
                 // the download bar then shows what really comes from the CDN.
-                completeBytes += keptBytes;
+                if (keptBytes > 0
+                    && std::any_of(haveChunk.begin(), haveChunk.end(), [](char c) { return c != 0; })) {
+                    completeBytes += keptBytes;
+                    const std::string detail = "Checking existing files… " + std::to_string(filesDone)
+                                               + "/" + std::to_string(totalFiles);
+                    emit(onProgress, user,
+                         depotkit_progress{completeBytes, seenBytes, 0, filesDone, totalFiles,
+                                           static_cast<uint32_t>(di),
+                                           static_cast<uint32_t>(req->depot_count),
+                                           DEPOTKIT_PHASE_PLANNING, detail.c_str()});
+                }
                 for (size_t ci = 0; ci < f.chunks.size(); ++ci) {
                     if (ci < haveChunk.size() && haveChunk[ci])
                         continue;
                     const auto &ch = f.chunks[ci];
                     WorkItem w;"""
+
+CHUNK_REUSE_SET_OLD = """    std::vector<std::string> skipReasons;
+"""
+CHUNK_REUSE_SET_NEW = """    std::vector<std::string> skipReasons;
+    // """ + CHUNK_REUSE_MARKER + """: paths an earlier depot already planned.
+    std::unordered_set<std::string> reusePlannedPaths;
+"""
+
+CHUNK_REUSE_INCLUDE_OLD = """#include <unordered_map>
+"""
+CHUNK_REUSE_INCLUDE_NEW = """#include <unordered_map>
+#include <unordered_set>
+"""
 
 
 def patch_chunk_reuse(text: str) -> str:
@@ -570,10 +630,14 @@ def patch_chunk_reuse(text: str) -> str:
         return text
     for name, old in (("helper anchor", CHUNK_REUSE_HELPER_ANCHOR),
                       ("planner completeness check", CHUNK_REUSE_PLAN_OLD),
-                      ("planner chunk queue", CHUNK_REUSE_QUEUE_OLD)):
+                      ("planner chunk queue", CHUNK_REUSE_QUEUE_OLD),
+                      ("planner state", CHUNK_REUSE_SET_OLD),
+                      ("includes", CHUNK_REUSE_INCLUDE_OLD)):
         if text.count(old) != 1:
             raise SystemExit(f"engine.cpp: chunk reuse {name} pattern missing")
+    text = text.replace(CHUNK_REUSE_INCLUDE_OLD, CHUNK_REUSE_INCLUDE_NEW, 1)
     text = text.replace(CHUNK_REUSE_HELPER_ANCHOR, CHUNK_REUSE_HELPER + CHUNK_REUSE_HELPER_ANCHOR, 1)
+    text = text.replace(CHUNK_REUSE_SET_OLD, CHUNK_REUSE_SET_NEW, 1)
     text = text.replace(CHUNK_REUSE_PLAN_OLD, CHUNK_REUSE_PLAN_NEW, 1)
     return text.replace(CHUNK_REUSE_QUEUE_OLD, CHUNK_REUSE_QUEUE_NEW, 1)
 
