@@ -461,6 +461,123 @@ def patch_file_list_api(text: str) -> str:
     return text.replace(FILE_LIST_API_OLD, FILE_LIST_API_NEW, 1)
 
 
+CHUNK_REUSE_MARKER = "steamidra: reuse unchanged chunks"
+CHUNK_REUSE_HELPER_ANCHOR = """/** TCP connect RTT in ms; INT_MAX on failure. Used to pin the fastest CDN. */"""
+CHUNK_REUSE_HELPER = """// """ + CHUNK_REUSE_MARKER + """ of an existing file.
+//
+// A file whose whole-file SHA-1 differs used to have every chunk queued. Games that pack
+// their content into a few large archives (Enshrouded: ~48 x 1 GB .dat files) then
+// re-downloaded the whole game for a small patch. Steam and DepotDownloader instead hash
+// the bytes already at each chunk's offset: a chunk's SHA is the SHA-1 of its
+// uncompressed data, so a match means those bytes are already correct and only the other
+// chunks need the CDN. Chunks never overlap, so the downloads cannot disturb what is kept.
+//
+// Sizes the file to the manifest first. Shrinking drops only a tail no chunk lives in;
+// growing pads with zeros, which matches only all-zero chunks, and those are correct.
+// Returns the bytes kept; have[i] != 0 marks chunk i as already in place.
+uint64_t probeExistingChunks(const std::string &path, const FileInfo &f, std::vector<char> &have,
+                             const Control *ctrl)
+{
+    namespace fs = std::filesystem;
+    have.assign(f.chunks.size(), 0);
+    if (f.chunks.empty())
+        return 0;
+    // Paths are UTF-8 (manifest names); u8string keeps them intact on Windows too.
+    const fs::path fsPath(std::u8string(path.begin(), path.end()));
+    std::error_code ec;
+    if (!fs::is_regular_file(fsPath, ec) || ec)
+        return 0;
+    const uint64_t onDisk = fs::file_size(fsPath, ec);
+    if (ec)
+        return 0;
+    if (onDisk != f.size) {
+        fs::resize_file(fsPath, f.size, ec);
+        if (ec)
+            return 0;
+    }
+    std::ifstream in(fsPath, std::ios::binary);
+    if (!in)
+        return 0;
+
+    // Read in file order so a hard disk streams instead of seeking back and forth.
+    std::vector<size_t> order(f.chunks.size());
+    for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return f.chunks[a].offset < f.chunks[b].offset; });
+
+    uint64_t kept = 0;
+    std::vector<uint8_t> buf;
+    for (const size_t i : order) {
+        if (ctrl && ctrl->cancelled.load())
+            break;
+        const ChunkInfo &ch = f.chunks[i];
+        if (ch.sha.size() != 20 || ch.offset > f.size || ch.uncompressed > f.size - ch.offset)
+            continue;
+        buf.resize(ch.uncompressed);
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(ch.offset));
+        if (ch.uncompressed > 0) {
+            in.read(reinterpret_cast<char *>(buf.data()),
+                    static_cast<std::streamsize>(ch.uncompressed));
+            if (static_cast<uint64_t>(in.gcount()) != ch.uncompressed)
+                continue;
+        }
+        try {
+            if (sha1(buf.data(), buf.size()) == ch.sha) {
+                have[i] = 1;
+                kept += ch.uncompressed;
+            }
+        } catch (...) {
+            // Hashing failed: download the chunk as before.
+        }
+    }
+    return kept;
+}
+
+"""
+
+CHUNK_REUSE_PLAN_OLD = """                if (fileLooksComplete(path, f.size, f.contentHash, req->validate != 0)) {"""
+CHUNK_REUSE_PLAN_NEW = """                // """ + CHUNK_REUSE_MARKER + """: one read of the file both decides
+                // whether it is complete and which chunks still need the CDN.
+                std::vector<char> haveChunk;
+                const bool probeChunks = req->validate != 0 && !f.chunks.empty();
+                const uint64_t keptBytes =
+                    probeChunks ? probeExistingChunks(path, f, haveChunk, ctrl) : 0;
+                if (ctrl && ctrl->cancelled.load())
+                    return DEPOTKIT_ERR_CANCELLED;
+                const bool allChunksKept =
+                    probeChunks
+                    && std::all_of(haveChunk.begin(), haveChunk.end(), [](char c) { return c != 0; });
+                if (allChunksKept
+                    || (!probeChunks
+                        && fileLooksComplete(path, f.size, f.contentHash, req->validate != 0))) {"""
+
+CHUNK_REUSE_QUEUE_OLD = """                for (const auto &ch : f.chunks) {
+                    WorkItem w;"""
+CHUNK_REUSE_QUEUE_NEW = """                // Kept chunks count as done for the planning bar, but stay out of totalBytes:
+                // the download bar then shows what really comes from the CDN.
+                completeBytes += keptBytes;
+                for (size_t ci = 0; ci < f.chunks.size(); ++ci) {
+                    if (ci < haveChunk.size() && haveChunk[ci])
+                        continue;
+                    const auto &ch = f.chunks[ci];
+                    WorkItem w;"""
+
+
+def patch_chunk_reuse(text: str) -> str:
+    if CHUNK_REUSE_MARKER in text:
+        return text
+    for name, old in (("helper anchor", CHUNK_REUSE_HELPER_ANCHOR),
+                      ("planner completeness check", CHUNK_REUSE_PLAN_OLD),
+                      ("planner chunk queue", CHUNK_REUSE_QUEUE_OLD)):
+        if text.count(old) != 1:
+            raise SystemExit(f"engine.cpp: chunk reuse {name} pattern missing")
+    text = text.replace(CHUNK_REUSE_HELPER_ANCHOR, CHUNK_REUSE_HELPER + CHUNK_REUSE_HELPER_ANCHOR, 1)
+    text = text.replace(CHUNK_REUSE_PLAN_OLD, CHUNK_REUSE_PLAN_NEW, 1)
+    return text.replace(CHUNK_REUSE_QUEUE_OLD, CHUNK_REUSE_QUEUE_NEW, 1)
+
+
 def write_if_changed(path: Path, text: str) -> None:
     if path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
@@ -488,6 +605,7 @@ def main() -> None:
                      patch_file_list_manifest_header(manifest_header.read_text(encoding="utf-8")))
     engine_text = patch_engine(engine.read_text(encoding="utf-8"))
     engine_text = patch_empty_entries(engine_text)
+    engine_text = patch_chunk_reuse(engine_text)
     write_if_changed(engine, patch_close_slot(engine_text))
     write_if_changed(header, patch_file_list_header(header.read_text(encoding="utf-8")))
     write_if_changed(api, patch_file_list_api(api.read_text(encoding="utf-8")))
