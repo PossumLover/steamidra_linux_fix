@@ -625,12 +625,20 @@ bool tryUnpackSteamStub(const QString& exePath, const QString& kit)
         return false;
     if (!QFileInfo::exists(unpacked))
         return false;
+    // exePath still carries its SteamStub section, so it is the file this build shipped.
+    // A backup already on disk is from an earlier build: keeping it made Sprout's health
+    // check report "A game file has the wrong size" after every update.
     const QString bak = exePath + QStringLiteral(".steamstub-bak");
-    if (!QFileInfo::exists(bak))
-        QFile::copy(exePath, bak);
-    QFile::remove(exePath);
-    if (!QFile::copy(unpacked, exePath))
+    QFile::remove(bak);
+    if (!QFile::rename(exePath, bak)) {
+        QFile::remove(unpacked);
         return false;
+    }
+    if (!QFile::rename(unpacked, exePath)) {
+        QFile::rename(bak, exePath);
+        QFile::remove(unpacked);
+        return false;
+    }
     return true;
 #endif
 }
