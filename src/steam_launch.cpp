@@ -14,29 +14,6 @@
 namespace steamidra {
 namespace {
 
-bool isBannedLaunchFileName(const QString& fileName)
-{
-    const QString lower = fileName.toLower();
-    if (lower == QStringLiteral("cmd.exe") || lower == QStringLiteral("cmd_stub.exe")
-        || lower == QStringLiteral("powershell.exe") || lower == QStringLiteral("conhost.exe"))
-        return true;
-    if (lower.contains(QStringLiteral("crash")) || lower.contains(QStringLiteral("unins"))
-        || lower.contains(QStringLiteral("setup")) || lower.contains(QStringLiteral("redist"))
-        || lower.contains(QStringLiteral("prereq")) || lower.contains(QStringLiteral("vcredist"))
-        || lower.contains(QStringLiteral("dxsetup")) || lower.contains(QStringLiteral("oalinst")))
-        return true;
-    if (lower == QStringLiteral("ffmpeg.exe") || lower == QStringLiteral("ffprobe.exe")
-        || lower == QStringLiteral("ffplay.exe") || lower == QStringLiteral("yt-dlp.exe")
-        || lower == QStringLiteral("youtube-dl.exe") || lower == QStringLiteral("texconv.exe")
-        || lower.startsWith(QStringLiteral("easyhook")) || lower.contains(QStringLiteral("easyhook"))
-        || lower == QStringLiteral("7z.exe") || lower == QStringLiteral("7za.exe")
-        || lower == QStringLiteral("curl.exe") || lower == QStringLiteral("wget.exe")
-        || lower == QStringLiteral("quickhash.exe") || lower == QStringLiteral("openvr_api.exe")
-        || lower == QStringLiteral("steam.exe") || lower.startsWith(QStringLiteral("steamless")))
-        return true;
-    return false;
-}
-
 QString normalizeRelPath(QString rel)
 {
     rel = rel.trimmed();
@@ -111,7 +88,7 @@ QJsonObject fetchSteamcmdApp(const QString& appid)
 int scoreSteamLaunchEntry(const QJsonObject& entry)
 {
     const QString executable = entry.value(QStringLiteral("executable")).toString().trimmed();
-    if (executable.isEmpty() || isBannedLaunchFileName(QFileInfo(executable).fileName()))
+    if (executable.isEmpty() || isBannedLaunchExeName(QFileInfo(executable).fileName()))
         return -1;
 
     const QJsonObject cfg = entry.value(QStringLiteral("config")).toObject();
@@ -218,7 +195,7 @@ ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString
     }
 
     const QString path = findLaunchExeHeuristic(installPath);
-    if (path.isEmpty() || isBannedLaunchFileName(QFileInfo(path).fileName()))
+    if (path.isEmpty() || isBannedLaunchExeName(QFileInfo(path).fileName()))
         return {};
     out.path = path;
     out.workingDirectory = QFileInfo(path).absolutePath();
@@ -342,7 +319,7 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
     }
 
     const QString path = findLaunchExeHeuristic(installPath);
-    if (!path.isEmpty() && !isBannedLaunchFileName(QFileInfo(path).fileName())) {
+    if (!path.isEmpty() && !isBannedLaunchExeName(QFileInfo(path).fileName())) {
         SteamLaunchOption opt;
         opt.id = QStringLiteral("default");
         opt.title = QFileInfo(path).completeBaseName();

@@ -33,5 +33,7 @@ void repairOnlineFixBeforeLaunch(const QString& installPath, const QString& appi
                                  const QString& pluginRoot);
 
 QString findLaunchExeHeuristic(const QString& installPath);
+/** Tools, installers and helpers that ship beside a game but never start it. */
+bool isBannedLaunchExeName(const QString& fileName);
 
 } // namespace steamidra

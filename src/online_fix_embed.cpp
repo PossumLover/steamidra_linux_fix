@@ -24,30 +24,30 @@
 #include <string>
 
 namespace steamidra {
-namespace {
 
 bool isBannedLaunchExeName(const QString& fileName)
 {
+    static const QStringList kExact = {
+        QStringLiteral("cmd.exe"),      QStringLiteral("cmd_stub.exe"),   QStringLiteral("powershell.exe"),
+        QStringLiteral("conhost.exe"),  QStringLiteral("ffmpeg.exe"),     QStringLiteral("ffprobe.exe"),
+        QStringLiteral("ffplay.exe"),   QStringLiteral("yt-dlp.exe"),     QStringLiteral("youtube-dl.exe"),
+        QStringLiteral("texconv.exe"),  QStringLiteral("7z.exe"),         QStringLiteral("7za.exe"),
+        QStringLiteral("curl.exe"),     QStringLiteral("wget.exe"),       QStringLiteral("quickhash.exe"),
+        QStringLiteral("openvr_api.exe"), QStringLiteral("steam.exe"),
+    };
+    // Also covers vcredist and dxsetup.
+    static const QStringList kParts = {
+        QStringLiteral("crash"),  QStringLiteral("unins"),   QStringLiteral("setup"),
+        QStringLiteral("redist"), QStringLiteral("prereq"),  QStringLiteral("oalinst"),
+        QStringLiteral("easyhook"),
+    };
     const QString lower = fileName.toLower();
-    if (lower == QStringLiteral("cmd.exe") || lower == QStringLiteral("cmd_stub.exe")
-        || lower == QStringLiteral("powershell.exe") || lower == QStringLiteral("conhost.exe"))
-        return true;
-    if (lower.contains(QStringLiteral("crash")) || lower.contains(QStringLiteral("unins"))
-        || lower.contains(QStringLiteral("setup")) || lower.contains(QStringLiteral("redist"))
-        || lower.contains(QStringLiteral("prereq")) || lower.contains(QStringLiteral("vcredist"))
-        || lower.contains(QStringLiteral("dxsetup")) || lower.contains(QStringLiteral("oalinst")))
-        return true;
-    if (lower == QStringLiteral("ffmpeg.exe") || lower == QStringLiteral("ffprobe.exe")
-        || lower == QStringLiteral("ffplay.exe") || lower == QStringLiteral("yt-dlp.exe")
-        || lower == QStringLiteral("youtube-dl.exe") || lower == QStringLiteral("texconv.exe")
-        || lower.startsWith(QStringLiteral("easyhook")) || lower.contains(QStringLiteral("easyhook"))
-        || lower == QStringLiteral("7z.exe") || lower == QStringLiteral("7za.exe")
-        || lower == QStringLiteral("curl.exe") || lower == QStringLiteral("wget.exe")
-        || lower == QStringLiteral("quickhash.exe") || lower == QStringLiteral("openvr_api.exe")
-        || lower == QStringLiteral("steam.exe") || lower.startsWith(QStringLiteral("steamless")))
-        return true;
-    return false;
+    return kExact.contains(lower) || lower.startsWith(QStringLiteral("steamless"))
+           || std::any_of(kParts.cbegin(), kParts.cend(),
+                          [&](const QString& part) { return lower.contains(part); });
 }
+
+namespace {
 
 QString pickOverlayExe(const QString& target);
 
