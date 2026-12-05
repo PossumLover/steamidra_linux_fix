@@ -1122,6 +1122,9 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
     QStringList files;
     QStringList dirs;
     QSet<QString> seen;
+    // A listed file is removed only at the size the other OS's depot gives it: a file of
+    // the user's own at the same path stays.
+    QHash<QString, qint64> listedSize;
     for (const QJsonValue& value : otherOsFiles) {
         const QJsonObject entry = value.toObject();
         const QString path = entry.value(QStringLiteral("path")).toString();
@@ -1130,7 +1133,10 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
             || isProtectedInventoryPath(path))
             continue;
         seen.insert(key);
-        (entry.value(QStringLiteral("dir")).toBool() ? dirs : files).append(path);
+        const bool dir = entry.value(QStringLiteral("dir")).toBool();
+        if (!dir)
+            listedSize.insert(path, entry.value(QStringLiteral("size")).toInteger(-1));
+        (dir ? dirs : files).append(path);
     }
     if (files.isEmpty() && dirs.isEmpty())
         return;
@@ -1201,6 +1207,9 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
         StaleFileStamp stamp;
         // Regular files only, reached through real directories (no links on the way).
         if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
+            continue;
+        if (const auto listed = listedSize.constFind(path);
+            listed != listedSize.cend() && listed.value() != stamp.size)
             continue;
 #if defined(Q_OS_WIN)
         const QString resolved = resolvedWindowsPath(absolutePath, missing);
