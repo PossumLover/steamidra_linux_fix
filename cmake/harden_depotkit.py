@@ -438,10 +438,8 @@ depotkit_result depotkit_manifest_list_files(const char *manifest_path, const ch
         for (auto &f : man.files) {{
             if (f.filename.find('\\0') != std::string::npos)
                 return DEPOTKIT_ERR_MANIFEST;
-            // Report the name exactly as runDownload() joins it onto the install path.
-            // decryptManifestFilenames() already turns '\\' into '/' for encrypted names;
-            // a plaintext name that still has one is written verbatim on Linux, so the
-            // caller must not map it onto a different, '/'-separated path.
+            // Report the name exactly as runDownload() joins it onto the install path:
+            // decryptManifestFilenames() gives every name the platform's separator.
             on_file(f.filename.c_str(), f.size,
                     f.contentHash.size() == 20 ? f.contentHash.data() : nullptr, f.flags, user);
         }}
@@ -666,6 +664,40 @@ def patch_chunk_reuse(text: str) -> str:
     return text.replace(CHUNK_REUSE_QUEUE_OLD, CHUNK_REUSE_QUEUE_NEW, 1)
 
 
+SEPARATORS_MARKER = "steamidra: platform separators for plaintext names"
+SEPARATORS_OLD = """    if (!m.filenamesEncrypted)
+        return true;
+"""
+SEPARATORS_NEW = r"""    // steamidra: platform separators for plaintext names. Manifests store Windows
+    // paths ("Bin\game.exe"); decryptDepotFilename() converts encrypted names, and
+    // plaintext ones need the same, or Linux writes "Bin\game.exe" as one file.
+    if (!m.filenamesEncrypted) {
+        for (auto &f : m.files) {
+            for (std::string *name : {&f.filename, &f.linkTarget}) {
+                for (char &c : *name) {
+#if defined(_WIN32)
+                    if (c == '/')
+                        c = '\\';
+#else
+                    if (c == '\\')
+                        c = '/';
+#endif
+                }
+            }
+        }
+        return true;
+    }
+"""
+
+
+def patch_plaintext_separators(text: str) -> str:
+    if SEPARATORS_MARKER in text:
+        return text
+    if SEPARATORS_OLD not in text:
+        raise SystemExit("manifest.cpp: decryptManifestFilenames pattern missing")
+    return text.replace(SEPARATORS_OLD, SEPARATORS_NEW, 1)
+
+
 def write_if_changed(path: Path, text: str) -> None:
     if path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
@@ -688,6 +720,7 @@ def main() -> None:
     write_if_changed(crypto, patch_crypto(crypto.read_text(encoding="utf-8")))
     write_if_changed(session, patch_session(session.read_text(encoding="utf-8")))
     manifest_text = patch_manifest(manifest.read_text(encoding="utf-8"))
+    manifest_text = patch_plaintext_separators(manifest_text)
     write_if_changed(manifest, patch_file_list_manifest(manifest_text))
     write_if_changed(manifest_header,
                      patch_file_list_manifest_header(manifest_header.read_text(encoding="utf-8")))
