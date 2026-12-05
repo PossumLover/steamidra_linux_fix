@@ -640,6 +640,29 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     // Do not prefer "exclusive" OS matches. That dropped Isaac DLC depots whose
     // platform hint is multi-bit or unknown while base 250902 is exclusive windows.
 
+    // A depot this OS needs that the source has no key or manifest for. Downloading the
+    // rest anyway updated the executable depot and left the shared content on the old
+    // build - a game that crashes or won't start, reported as a successful update. Stop
+    // before anything is written so the old build stays intact and playable.
+    QStringList missing;
+    for (const QString& depotId : depotIds) {
+        if (steamSaysOtherOs(depotId))
+            continue;
+        const bool available = std::any_of(cands.begin(), cands.end(),
+                                           [&](const Cand& c) { return c.depotId == depotId; });
+        if (!available)
+            missing.append(depotId);
+    }
+    if (!missing.isEmpty()) {
+        qWarning().noquote() << "[steamidra] missing depot(s) for" << wantOsName << ":"
+                             << missing.join(QLatin1Char(','));
+        throw std::runtime_error(
+            QStringLiteral("The source doesn't have all of this game's files yet (depot %1). "
+                           "Your installed game was not changed - try again later.")
+                .arg(missing.join(QStringLiteral(", ")))
+                .toStdString());
+    }
+
     QStringList matchedIds;
     matchedIds.reserve(static_cast<int>(matched.size()));
     for (const Cand& c : matched)
@@ -747,7 +770,15 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
             return {};
         }
     }
-    if (bridge.skippedDepot || held.size() != matched.size()) {
+    // depotkit skips a depot whose manifest it cannot load and still returns OK once any
+    // other depot loaded: the install now mixes builds, so it must not count as done.
+    if (bridge.skippedDepot) {
+        qWarning() << "[steamidra] depotkit skipped a depot: download incomplete";
+        throw std::runtime_error(
+            "Part of this game could not be downloaded (a depot's file list was unreadable). "
+            "Try again later, then run Verify files.");
+    }
+    if (held.size() != matched.size()) {
         qWarning() << "[steamidra] keeping file inventory: incomplete depot download";
         return {};
     }
