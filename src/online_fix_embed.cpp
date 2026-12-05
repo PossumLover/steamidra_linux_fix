@@ -407,6 +407,19 @@ void writeOnlineFixIni(const QString& path, const QString& realAppId, const QStr
     f.commit();
 }
 
+/** The UnlockAllDLC value an existing OnlineFix.ini carries (true when absent). */
+bool onlineFixIniUnlocksAllDlc(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return true;
+    static const QRegularExpression unlockLine(
+        QStringLiteral("^\\s*UnlockAllDLC\\s*=\\s*(\\S+)"),
+        QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = unlockLine.match(QString::fromUtf8(file.readAll()));
+    return !m.hasMatch() || m.captured(1).compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
+}
+
 /** FreeTP SteamFix: Proton steamclient looks for GameOverlayRenderer.dll.
  *  OF.me: never plant that alias - the extra file trips Self-protection (error 4). */
 void plantValveOverlayAlias(const QString& target, bool want32)
@@ -1376,8 +1389,10 @@ void repairOnlineFixBeforeLaunch(const QString& installPath, const QString& appi
         if (QFileInfo::exists(target + QStringLiteral("/OnlineFix.ini"))
             || QFileInfo::exists(target + QStringLiteral("/OnlineFix64.dll"))
             || QFileInfo::exists(target + QStringLiteral("/OnlineFix.dll"))) {
-            writeOnlineFixIni(target + QStringLiteral("/OnlineFix.ini"), appid,
-                              QStringLiteral("480"));
+            // Keep the DLC choice applySelectedDlc() just wrote: the writer's default
+            // (unlock everything) re-enabled DLC the user had turned off, on every launch.
+            const QString ini = target + QStringLiteral("/OnlineFix.ini");
+            writeOnlineFixIni(ini, appid, QStringLiteral("480"), onlineFixIniUnlocksAllDlc(ini));
         }
         if (QFileInfo::exists(target + QStringLiteral("/SteamOverlay32.dll"))
             || QFileInfo::exists(target + QStringLiteral("/OnlineFix.dll")))

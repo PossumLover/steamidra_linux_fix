@@ -222,6 +222,30 @@ EMPTY_ENTRIES_NEW = r"""                std::string path = std::string(req->inst
 #endif
                 path += f.filename;""" + f"""
                 // {EMPTY_ENTRIES_MARKER}
+                // steamidra: reject manifest paths that leave the install folder
+                {{
+                    const std::string &name = f.filename;
+                    bool unsafe = (!name.empty() && (name.front() == '/' || name.front() == '\\\\'))
+                        || name.find(':') != std::string::npos || name.find('\\0') != std::string::npos;
+                    size_t start = 0;
+                    while (!unsafe && start <= name.size()) {{
+                        size_t end = name.find_first_of("/\\\\", start);
+                        if (end == std::string::npos)
+                            end = name.size();
+                        if (name.compare(start, end - start, "..") == 0 && end - start == 2)
+                            unsafe = true;
+                        start = end + 1;
+                    }}
+                    if (unsafe) {{
+                        const std::string detail = "unsafe path in manifest: " + name;
+                        emit(onProgress, user,
+                             depotkit_progress{{completeBytes, seenBytes, 0, filesDone, totalFiles,
+                                               static_cast<uint32_t>(di),
+                                               static_cast<uint32_t>(req->depot_count),
+                                               DEPOTKIT_PHASE_ERROR, detail.c_str()}});
+                        return DEPOTKIT_ERR_IO;
+                    }}
+                }}
                 if (f.flags & kFileFlagDirectory) {{
                     std::error_code ec;
                     std::filesystem::create_directories(std::filesystem::path(path), ec);
@@ -229,17 +253,16 @@ EMPTY_ENTRIES_NEW = r"""                std::string path = std::string(req->inst
                 }}
                 ++totalFiles;
                 seenBytes += f.size;
-#if !defined(_WIN32)
                 if (f.size == 0) {{
                     std::error_code ec;
-                    const auto size = std::filesystem::file_size(path, ec);
+                    const auto size = std::filesystem::file_size(std::filesystem::path(path), ec);
                     if (size != 0 || ec) {{
                         bool ready = false;
                         if (!ec) {{
-                            std::filesystem::resize_file(path, 0, ec);
+                            std::filesystem::resize_file(std::filesystem::path(path), 0, ec);
                             ready = !ec;
                         }} else if (ec == std::errc::no_such_file_or_directory && ensureParentDir(path)) {{
-                            std::ofstream emptyFile(path, std::ios::binary | std::ios::trunc);
+                            std::ofstream emptyFile(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
                             emptyFile.close();
                             ready = static_cast<bool>(emptyFile);
                         }}
@@ -255,8 +278,7 @@ EMPTY_ENTRIES_NEW = r"""                std::string path = std::string(req->inst
                     }}
                     ++filesDone;
                     continue;
-                }}
-#endif"""
+                }}"""
 
 
 def patch_empty_entries(text: str) -> str:
