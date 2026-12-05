@@ -222,7 +222,9 @@ EMPTY_ENTRIES_NEW = r"""                std::string path = std::string(req->inst
 #endif
                 path += f.filename;""" + f"""
                 // {EMPTY_ENTRIES_MARKER}
-                // steamidra: reject manifest paths that leave the install folder
+                // steamidra: reject manifest names that climb out of the install folder
+                // (a .. component, a leading slash or a drive). This is a check on the
+                // name only: links inside the folder are followed, as for every write.
                 {{
                     const std::string &name = f.filename;
                     bool unsafe = (!name.empty() && (name.front() == '/' || name.front() == '\\\\'))
