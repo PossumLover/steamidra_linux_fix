@@ -1,0 +1,37 @@
+name: depotkit drift
+
+# The build pins depotkit to one commit and patches it at configure time
+# (cmake/harden_depotkit.py). This checks, once a week, whether those patches
+# still apply to depotkit's newest commit, so moving the pin is never a surprise.
+# It fails when a patch no longer applies; it never changes the pin.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patches-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Try the patches on depotkit's newest commit
+        run: |
+          source scripts/ci/read-launcher-toolchain.sh
+          git clone --depth 1 "${DEPOTKIT_GIT_URL}" /tmp/depotkit
+          latest="$(git -C /tmp/depotkit rev-parse HEAD)"
+          echo "pinned: ${DEPOTKIT_REF}"
+          echo "newest: ${latest}"
+          python cmake/harden_depotkit.py /tmp/depotkit
+          if [[ "${latest}" != "${DEPOTKIT_REF}" ]]; then
+            echo "::notice::depotkit has moved past the pin and the patches still apply. To take it, set DEPOTKIT_REF=${latest} in scripts/ci/launcher-toolchain.env."
+          fi
