@@ -5,10 +5,12 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QTemporaryDir>
 #include <QLocale>
 #include <QProcess>
@@ -80,6 +82,18 @@ QByteArray readFile(const QDir& root, const QString& name)
 {
     QFile file(root.filePath(name));
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+QMap<QString, QByteArray> snapshotFiles(const QDir& root)
+{
+    QMap<QString, QByteArray> files;
+    QDirIterator it(root.path(), QDir::Files | QDir::Hidden | QDir::System,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString name = root.relativeFilePath(it.next());
+        files.insert(name, readFile(root, name));
+    }
+    return files;
 }
 
 QByteArray minimalPe(quint16 machine, const QByteArray& tag = {})
@@ -970,12 +984,26 @@ void PluginTests::embedOnlineFixRedpoint()
     QVERIFY(writeFile(kit, u"winmm.dll"_s, "kit winmm"));
     const auto settings = onlineFixSettings(kit);
 
+    const auto before = snapshotFiles(install);
     const auto noEpic = embedOnlineFix(install.path(), u"123"_s, root.path(), settings);
     QVERIFY(!noEpic.ok && !noEpic.embedded && !noEpic.epic);
     QVERIFY(noEpic.error.startsWith(u"Game uses RedpointEOS but EpicFix64.dll is not"_s));
-    QCOMPARE(readFile(target, u"SteamFix.ini"_s), QByteArray("old ini"));
+    QCOMPARE(snapshotFiles(install), before);
 
     QVERIFY(writeFile(kit, u"windows/EpicFix64.dll"_s, "epic64"));
+    QVERIFY(target.mkdir(u"OnlineFix64.dll"_s));
+    const auto blockedCopy = embedOnlineFix(install.path(), u"123"_s, root.path(), settings);
+    QVERIFY(!blockedCopy.ok && !blockedCopy.embedded);
+    QCOMPARE(blockedCopy.error, u"Online-Fix kit missing OnlineFix64.dll (kit missing/quarantined?)"_s);
+    // With the x64 copy blocked, an x86 OnlineFix.dll in the kit is not a fallback.
+    QVERIFY(writeFile(kit, u"OnlineFix.dll"_s, minimalPe(0x14c)));
+    const auto x86Fallback = embedOnlineFix(install.path(), u"123"_s, root.path(), settings);
+    QVERIFY(!x86Fallback.ok && !x86Fallback.embedded);
+    QCOMPARE(x86Fallback.error, blockedCopy.error);
+    QVERIFY(QFile::remove(kit.filePath(u"OnlineFix.dll"_s)));
+    QVERIFY(target.rmdir(u"OnlineFix64.dll"_s));
+    QCOMPARE(snapshotFiles(install), before);
+
     const auto result = embedOnlineFix(install.path(), u"123"_s, root.path(), settings);
     QVERIFY2(result.ok, qPrintable(result.error));
     QVERIFY(result.embedded && result.epic && !result.skipped);
@@ -1037,21 +1065,20 @@ void PluginTests::embedSteamFix()
     }
     auto settings = onlineFixSettings(kit);
     settings.insert(u"autoEmbedOnlineFix"_s, !x86);
+    const auto before = snapshotFiles(install);
     const auto result = embedOnlineFix(install.path(), u"123"_s, root.path(), settings, x86);
+    if (x86 && !hasPair) {
+        QVERIFY(!result.ok && !result.embedded && result.targets.isEmpty());
+        QCOMPARE(result.error, u"32-bit Online-Fix kit missing (x86_optional.zip / SteamFix32). "
+                               u"It may have been quarantined by Windows Security."_s);
+        QCOMPARE(snapshotFiles(install), before);
+        return;
+    }
+    QVERIFY2(result.ok, qPrintable(result.error));
     const auto ini = readFile(install, u"SteamFix.ini"_s);
     QVERIFY(ini.contains("RealAppId=123\r\nFakeAppId=480\r\n"));
     QVERIFY(ini.contains("UnlockAllDLC=true\r\n"));
     QVERIFY(ini.endsWith("[DLC]\r\n0=dlc\r\n"));
-    if (x86 && !hasPair) {
-        QVERIFY(!result.ok && !result.embedded && result.targets.isEmpty());
-        QVERIFY(result.error.startsWith(u"32-bit Online-Fix kit missing"_s));
-        // ODD: a missing pair leaves a newly written INI and deletes the existing loader.
-        QVERIFY(!install.exists(u"winmm.dll"_s));
-        QVERIFY(!install.exists(u"winmm.txt"_s));
-        QVERIFY(!install.exists(launchMarkerName));
-        return;
-    }
-    QVERIFY2(result.ok, qPrintable(result.error));
     QVERIFY(result.embedded && !result.epic && !result.skipped);
     QCOMPARE(result.targets, QStringList{install.path()});
     QCOMPARE(readFile(install, u"winmm.dll"_s), x86 ? loader32 : QByteArray("winmm64"));
@@ -1108,18 +1135,17 @@ void PluginTests::embedX86OnlineFix()
         QVERIFY(writeFile(kit, u"x86_optional/StubDRM32.dll"_s, minimalPe(0x14c)));
     }
 
+    const auto before = snapshotFiles(install);
     const auto result = embedOnlineFix(install.path(), u"123"_s, root.path(), onlineFixSettings(kit));
-    QVERIFY(!install.exists(u"OnlineFix64.dll"_s));
     if (layout == u"missing"_s) {
         QVERIFY(!result.ok && !result.embedded && result.targets.isEmpty());
-        QVERIFY(result.error.startsWith(u"32-bit Online-Fix kit missing"_s));
-        // ODD: a missing pair still writes OnlineFix.ini and strips the old x64 fix.
-        QVERIFY(install.exists(u"OnlineFix.ini"_s));
-        QVERIFY(!install.exists(launchMarkerName));
-        QVERIFY(!install.exists(u"dlllist.txt"_s));
+        QCOMPARE(result.error, u"32-bit Online-Fix kit missing (x86_optional.zip with OnlineFix.dll + "
+                               u"winmm32 + SteamOverlay32). Kit may be quarantined."_s);
+        QCOMPARE(snapshotFiles(install), before);
         return;
     }
     QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(!install.exists(u"OnlineFix64.dll"_s));
     QVERIFY(result.embedded && !result.epic);
     QCOMPARE(result.targets, QStringList{install.path()});
     QCOMPARE(readFile(install, u"winmm.dll"_s), named ? namedLoader : plain ? plainLoader : optionalLoader);
@@ -1184,7 +1210,7 @@ void PluginTests::applyDlcUnlocksSteamFix()
     QVERIFY(writeFile(target, onlineIni, "unrelated ini"));
     QVERIFY(writeFile(root, launchMarkerName, R"({"keep":42,"appid":"old"})"));
 
-    const QStringList ids{u"200"_s, QString(), u"200"_s, u" 300 "_s};
+    const QStringList ids{u"200"_s, QString(), u" 200 "_s, u" 300 "_s, u"  "_s};
     QVERIFY(applyDlcUnlocks(root.path(), u"123"_s, ids));
     auto ini = readFile(target, steamIni);
     QVERIFY(ini.contains("RealAppId=123\r\n"));
@@ -1196,7 +1222,7 @@ void PluginTests::applyDlcUnlocksSteamFix()
     QVERIFY(!root.exists(steamIni));
     auto marker = QJsonDocument::fromJson(readFile(root, launchMarkerName)).object();
     QCOMPARE(marker, (QJsonObject{{u"keep"_s, 42}, {u"appid"_s, u"123"_s},
-                                  {u"selectedDlc"_s, QJsonArray{u"200"_s, u"200"_s, u" 300 "_s}}}));
+                                  {u"selectedDlc"_s, QJsonArray{u"200"_s, u"300"_s}}}));
 
     QVERIFY(applyDlcUnlocks(root.path(), u"123"_s, {}));
     ini = readFile(target, steamIni);
@@ -1222,13 +1248,22 @@ void PluginTests::applyDlcUnlocksOnlineFix()
     QVERIFY(!root.exists(steamIni));
     QVERIFY(readFile(root, onlineIni).contains("UnlockAllDLC=false\r\n"));
 
-    const QByteArray gameIni = "[Main]\nRealAppId=123\nUnlockAllDLC=true\n[Hashes]\nsteam=abc\n";
+    const QByteArray gameIni = "\xEF\xBB\xBF[Main]\r\nRealAppId=123\r\n"
+                               "  UnlockAllDLC = true ; keep comment\r\n[Hashes]\r\nsteam=abc\r\n";
     QVERIFY(writeFile(root, onlineIni, gameIni));
     QVERIFY(applyDlcUnlocks(root.path(), u"123"_s, {}));
-    // ODD: preserving the game-specific INI also preserves its old DLC setting.
-    QCOMPARE(readFile(root, onlineIni), gameIni);
+    QByteArray disabledIni = gameIni;
+    disabledIni.replace("= true", "= false");
+    QCOMPARE(readFile(root, onlineIni), disabledIni);
     const auto marker = QJsonDocument::fromJson(readFile(root, launchMarkerName)).object();
     QCOMPARE(marker.value(u"selectedDlc"_s), QJsonValue(QJsonArray{}));
+    QVERIFY(applyDlcUnlocks(root.path(), u"123"_s, {u"200"_s}));
+    QCOMPARE(readFile(root, onlineIni), gameIni);
+
+    QVERIFY(writeFile(root, onlineIni, "[Main]\nRealAppId=123\n[Hashes]\nsteam=abc\n"));
+    QVERIFY(applyDlcUnlocks(root.path(), u"123"_s, {}));
+    QCOMPARE(readFile(root, onlineIni),
+             QByteArray("[Main]\nUnlockAllDLC=false\nRealAppId=123\n[Hashes]\nsteam=abc\n"));
 }
 
 void PluginTests::applyDlcUnlocksMarkerOnly()
@@ -1256,10 +1291,13 @@ void PluginTests::applyDlcUnlocksMarkerOnly()
     const auto ini = readFile(root, u"SteamFix.ini"_s);
     QVERIFY(ini.contains("Overlay=true\r\n"));
     QVERIFY(ini.contains("Workshop=true\r\n"));
-    // ODD: a list containing only an empty ID unlocks everything but records no selected DLC.
-    QVERIFY(ini.endsWith("[DLC]\r\n0=dlc\r\n"));
+    QVERIFY(ini.contains("UnlockAllDLC=false\r\n"));
+    QVERIFY(ini.endsWith("[DLC]\r\n"));
     const auto updated = QJsonDocument::fromJson(readFile(root, launchMarkerName)).object();
     QCOMPARE(updated.value(u"selectedDlc"_s), QJsonValue(QJsonArray{}));
+    QVERIFY(applyDlcUnlocks(root.path(), u"123"_s, {}));
+    QCOMPARE(readFile(root, u"SteamFix.ini"_s), ini);
+    QCOMPARE(QJsonDocument::fromJson(readFile(root, launchMarkerName)).object(), updated);
 }
 
 void PluginTests::pluginLaunchUsesSelectedOptionThenSteamMarker()
