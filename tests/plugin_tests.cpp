@@ -1,5 +1,6 @@
 #include "install_pipeline_internal.h"
 #include "steam_launch_internal.h"
+#include "steamidra_plugin.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -10,7 +11,12 @@
 #include <QTemporaryDir>
 #include <QLocale>
 #include <QProcess>
+#include <QUuid>
 #include <QtTest>
+
+#if defined(Q_OS_WIN)
+#  include <windows.h>
+#endif
 
 #include <stdexcept>
 
@@ -20,6 +26,46 @@ using namespace Qt::StringLiterals;
 namespace {
 
 const auto markerName = u".arachnel-steamidra-files"_s;
+const auto launchMarkerName = u".arachnel-steamidra"_s;
+
+// Launch repair writes Steam settings on Windows; give it a disposable HKCU.
+class LaunchRegistry {
+public:
+    LaunchRegistry()
+    {
+#if defined(Q_OS_WIN)
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, m_path.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_ALL_ACCESS, nullptr, &m_key, nullptr) == ERROR_SUCCESS)
+            m_valid = RegOverridePredefKey(HKEY_CURRENT_USER, m_key) == ERROR_SUCCESS;
+#endif
+    }
+
+    ~LaunchRegistry()
+    {
+#if defined(Q_OS_WIN)
+        if (m_valid)
+            RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        if (m_key) {
+            RegCloseKey(m_key);
+            RegDeleteTreeW(HKEY_CURRENT_USER, m_path.c_str());
+        }
+#endif
+    }
+
+    bool isValid() const { return m_valid; }
+    LaunchRegistry(const LaunchRegistry&) = delete;
+    LaunchRegistry& operator=(const LaunchRegistry&) = delete;
+
+private:
+#if defined(Q_OS_WIN)
+    const std::wstring m_path =
+        (u"Software\\SteamidraPluginTests-"_s + QUuid::createUuid().toString()).toStdWString();
+    HKEY m_key = nullptr;
+    bool m_valid = false;
+#else
+    bool m_valid = true;
+#endif
+};
 
 bool writeFile(const QDir& root, const QString& name, const QByteArray& bytes = "abc")
 {
@@ -91,6 +137,13 @@ private slots:
     void filterDepotsManifestFallback();
     void collectLaunchMetadata();
     void collectLaunchHeuristic();
+    void pluginLaunchUsesSelectedOptionThenSteamMarker();
+    void pluginLaunchResolvesThenUsesLegacyMarker();
+    void pluginLaunchSteamFallback_data();
+    void pluginLaunchSteamFallback();
+    void pluginLaunchOptionsDiscoverAndCache();
+    void pluginDetectUpdate_data();
+    void pluginDetectUpdate();
     void depotkitRequestAndProgress();
     void depotkitOsFallbackAndInvalidId();
     void depotkitStopsBeforeDownload();
@@ -509,6 +562,260 @@ void PluginTests::collectLaunchHeuristic()
     QCOMPARE(options[0].path, root.filePath(u"Game.exe"_s));
     QCOMPARE(options[0].workingDirectory, root.path());
     QVERIFY(options[0].isDefault);
+}
+
+void PluginTests::pluginLaunchUsesSelectedOptionThenSteamMarker()
+{
+    const LaunchRegistry registry;
+    QVERIFY(registry.isValid());
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    const SteamidraPlugin plugin(root.path());
+    arachnel::core::LibraryGame local;
+    // No app ID: even if the cache is skipped, launch discovery stays offline.
+    local.installPath = root.path();
+    QVERIFY(writeFile(root, u"Game.exe"_s));
+    QVERIFY(writeFile(root, u"bin/cached.bin"_s));
+    QVERIFY(root.mkdir(u"directory"_s));
+    const QString cached = root.filePath(u"bin/cached.bin"_s);
+    const QString staleWorkDir = root.filePath(u"missing"_s);
+    const QJsonObject selected{{u"id"_s, u"extra"_s}, {u"title"_s, u"Extra mode"_s},
+                               {u"executable"_s, cached}, {u"workingDirectory"_s, staleWorkDir},
+                               {u"arguments"_s, QJsonArray{u" --extra "_s, 7, u""_s}},
+                               {u"type"_s, u"option"_s}, {u"isDefault"_s, true}};
+    const QJsonObject directory{{u"id"_s, u"dir"_s}, {u"path"_s, root.filePath(u"directory"_s)},
+                                {u"executable"_s, cached}};
+    const QJsonObject missing{{u"id"_s, u"missing"_s}, {u"path"_s, staleWorkDir},
+                              {u"executable"_s, cached}};
+    const QJsonObject launch{{u"type"_s, u"exe"_s}, {u"source"_s, u"steam"_s},
+                             {u"path"_s, cached}, {u"workingDirectory"_s, staleWorkDir},
+                             {u"arguments"_s, QJsonArray{u" --steam "_s, 7, u" "_s, u"two words"_s}}};
+    const auto marker = QJsonDocument(QJsonObject{
+        {u"launch"_s, launch}, {u"launchOptions"_s, QJsonArray{7, missing, selected, directory}}
+    }).toJson();
+    QVERIFY(writeFile(root, launchMarkerName, marker));
+
+    const auto options = plugin.launchOptions(local);
+    QCOMPARE(options.size(), 2);
+    QCOMPARE(options[0].id, u"extra"_s);
+    QCOMPARE(options[0].title, u"Extra mode"_s);
+    QCOMPARE(options[0].type, u"option"_s);
+    QVERIFY(options[0].isDefault);
+    QCOMPARE(options[1].id, u"dir"_s);
+    // ODD: A cached option accepts a directory as its executable and prefers path over executable.
+    QCOMPARE(options[1].executable, root.filePath(u"directory"_s));
+    QVERIFY(!options[1].isDefault);
+    local.selectedLaunchOptionId = u"dir"_s;
+    const auto directoryInfo = plugin.launchInfo(local);
+    QCOMPARE(directoryInfo.executable, options[1].executable);
+    QCOMPARE(directoryInfo.workingDirectory, root.path());
+
+    local.selectedLaunchOptionId = u"extra"_s;
+    const auto selectedInfo = plugin.launchInfo(local);
+    QCOMPARE(selectedInfo.executable, cached);
+    // ODD: Selected options keep a nonexistent working directory and untrimmed/empty arguments.
+    QCOMPARE(selectedInfo.workingDirectory, staleWorkDir);
+    QCOMPARE(selectedInfo.arguments, (QStringList{u" --extra "_s, {}, {}}));
+    QCOMPARE(selectedInfo.arguments, options[0].arguments);
+
+    for (const QString& selection : {QString(), u"missing"_s}) {
+        local.selectedLaunchOptionId = selection;
+        const auto info = plugin.launchInfo(local);
+        QCOMPARE(info.executable, cached);
+        QCOMPARE(info.workingDirectory, root.filePath(u"bin"_s));
+        QCOMPARE(info.arguments, (QStringList{u"--steam"_s, u"two words"_s}));
+    }
+    QCOMPARE(readFile(root, launchMarkerName), marker);
+}
+
+void PluginTests::pluginLaunchResolvesThenUsesLegacyMarker()
+{
+    const LaunchRegistry registry;
+    QVERIFY(registry.isValid());
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    const SteamidraPlugin plugin(root.path());
+    arachnel::core::LibraryGame local;
+    local.installPath = root.path();
+    QVERIFY(writeFile(root, u"bin/Game.exe"_s));
+    QVERIFY(writeFile(root, u"legacy.bin"_s));
+    QVERIFY(writeFile(root, u"Cmd.Exe"_s));
+    const QString game = root.filePath(u"bin/Game.exe"_s);
+    const QString legacy = root.filePath(u"legacy.bin"_s);
+    const QJsonObject launch{{u"type"_s, u"exe"_s}, {u"source"_s, u"heuristic"_s},
+                             {u"path"_s, legacy}, {u"workingDirectory"_s, root.filePath(u"bin"_s)},
+                             {u"arguments"_s, QJsonArray{u" --old "_s}}};
+    QJsonObject marker{{u"launch"_s, launch}, {u"appid"_s, u"old"_s}, {u"unrelated"_s, 42}};
+    const auto writeMarker = [&] {
+        return writeFile(root, launchMarkerName, QJsonDocument(marker).toJson());
+    };
+    QVERIFY(writeMarker());
+    const auto resolved = plugin.launchInfo(local);
+    QCOMPARE(resolved.executable, game);
+    QCOMPARE(resolved.workingDirectory, root.filePath(u"bin"_s));
+    QVERIFY(resolved.arguments.isEmpty());
+    const QJsonObject refreshedLaunch{{u"type"_s, u"exe"_s}, {u"source"_s, u"heuristic"_s},
+                                      {u"path"_s, game}, {u"workingDirectory"_s, resolved.workingDirectory}};
+    auto refreshed = marker;
+    refreshed.insert(u"launch"_s, refreshedLaunch);
+    QCOMPARE(QJsonDocument::fromJson(readFile(root, launchMarkerName)).object(), refreshed);
+
+    QVERIFY(QFile::remove(game));
+    QVERIFY(writeMarker());
+    const auto fallback = plugin.launchInfo(local);
+    QCOMPARE(fallback.executable, legacy);
+    QCOMPARE(fallback.workingDirectory, root.filePath(u"bin"_s));
+    QCOMPARE(fallback.arguments, QStringList{u"--old"_s});
+
+    auto command = launch;
+    command.insert(u"path"_s, root.filePath(u"Cmd.Exe"_s));
+    command.insert(u"source"_s, u"steam"_s);
+    marker.insert(u"launch"_s, command);
+    QVERIFY(writeMarker());
+    const auto noLaunch = plugin.launchInfo(local);
+    QVERIFY(noLaunch.executable.isEmpty());
+    QVERIFY(noLaunch.arguments.isEmpty());
+    QCOMPARE(noLaunch.workingDirectory, local.installPath);
+}
+
+void PluginTests::pluginLaunchSteamFallback_data()
+{
+    QTest::addColumn<QString>("steamAppId");
+    QTest::addColumn<QString>("id");
+    QTest::addColumn<QString>("magnetUri");
+    QTest::addColumn<QString>("appId");
+    QTest::newRow("explicit") << u"steam://app/100"_s << u"steam-200"_s << u"300"_s << u"100"_s;
+    QTest::newRow("entry-id") << QString() << u"steam-200"_s << u"300"_s << u"200"_s;
+    // ODD: Unlike install, launch passes an untrimmed, nonnumeric magnet through to Steam.
+    QTest::newRow("magnet") << QString() << u"other-200"_s << u" raw "_s << u" raw "_s;
+    QTest::newRow("empty") << QString() << u"other-200"_s << QString() << QString();
+}
+
+void PluginTests::pluginLaunchSteamFallback()
+{
+    QFETCH(QString, steamAppId);
+    QFETCH(QString, id);
+    QFETCH(QString, magnetUri);
+    QFETCH(QString, appId);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const SteamidraPlugin plugin(temp.path());
+    arachnel::core::LibraryGame local;
+    local.installPath = QDir(temp.path()).filePath(u"missing"_s);
+    local.steamAppId = steamAppId;
+    local.id = id;
+    local.magnetUri = magnetUri;
+    const auto info = plugin.launchInfo(local);
+    if (appId.isEmpty()) {
+        QVERIFY(info.executable.isEmpty());
+        QVERIFY(info.arguments.isEmpty());
+        QCOMPARE(info.workingDirectory, local.installPath);
+    } else {
+        QVERIFY(!info.executable.isEmpty());
+        QCOMPARE(info.arguments, QStringList{u"steam://rungameid/"_s + appId});
+        QCOMPARE(info.workingDirectory, info.executable == u"steam"_s
+                                            ? local.installPath : QFileInfo(info.executable).absolutePath());
+    }
+}
+
+void PluginTests::pluginLaunchOptionsDiscoverAndCache()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    const SteamidraPlugin plugin(root.path());
+    arachnel::core::LibraryGame local;
+    QVERIFY(plugin.launchOptions(local).isEmpty());
+    local.installPath = root.filePath(u"missing"_s);
+    QVERIFY(plugin.launchOptions(local).isEmpty());
+    local.installPath = root.path();
+    QVERIFY(writeFile(root, launchMarkerName, "{invalid json"));
+    QVERIFY(plugin.launchOptions(local).isEmpty());
+    QCOMPARE(readFile(root, launchMarkerName), QByteArray("{invalid json"));
+
+    const QJsonObject stale{{u"id"_s, u"old"_s}, {u"path"_s, root.filePath(u"old.exe"_s)}};
+    const QJsonObject marker{{u"unrelated"_s, 42}, {u"launchOptions"_s, QJsonArray{stale}}};
+    QVERIFY(writeFile(root, launchMarkerName, QJsonDocument(marker).toJson()));
+    QVERIFY(writeFile(root, u"bin/Game.exe"_s));
+    const QString game = root.filePath(u"bin/Game.exe"_s);
+    const QString workingDirectory = root.filePath(u"bin"_s);
+    const auto discovered = plugin.launchOptions(local);
+    QCOMPARE(discovered.size(), 1);
+    QCOMPARE(discovered[0].id, u"default"_s);
+    QCOMPARE(discovered[0].title, u"Game"_s);
+    QCOMPARE(discovered[0].executable, game);
+    QCOMPARE(discovered[0].workingDirectory, workingDirectory);
+    QVERIFY(discovered[0].arguments.isEmpty());
+    QVERIFY(discovered[0].type.isEmpty());
+    QVERIFY(discovered[0].isDefault);
+
+    const QJsonObject cached{{u"id"_s, u"default"_s}, {u"title"_s, u"Game"_s}, {u"path"_s, game},
+                             {u"workingDirectory"_s, workingDirectory}, {u"arguments"_s, QJsonArray()},
+                             {u"type"_s, u""_s}, {u"isDefault"_s, true}};
+    auto expected = marker;
+    expected.insert(u"launchOptions"_s, QJsonArray{cached});
+    const auto markerBytes = readFile(root, launchMarkerName);
+    QCOMPARE(QJsonDocument::fromJson(markerBytes).object(), expected);
+    const auto fromCache = plugin.launchOptions(local);
+    QCOMPARE(fromCache.size(), 1);
+    QCOMPARE(fromCache[0].executable, game);
+    QCOMPARE(readFile(root, launchMarkerName), markerBytes);
+}
+
+void PluginTests::pluginDetectUpdate_data()
+{
+    QTest::addColumn<QString>("localVersion");
+    QTest::addColumn<QString>("remoteVersion");
+    QTest::addColumn<QString>("localUpload");
+    QTest::addColumn<QString>("remoteUpload");
+    QTest::addColumn<QString>("expected");
+    const QString none;
+    const auto oldDay = u"2025-02-01"_s;
+    const auto newDay = u"2025-02-02"_s;
+    QTest::newRow("no-metadata") << none << none << none << none << none;
+    QTest::newRow("first-version") << none << u"100"_s << newDay << oldDay << u"100"_s;
+    QTest::newRow("changed-build") << u"100"_s << u"101"_s << newDay << oldDay << u"101"_s;
+    // ODD: Any differing build IDs count as an update, even a numerically older remote build.
+    QTest::newRow("lower-build") << u"101"_s << u"100"_s << newDay << oldDay << u"100"_s;
+    QTest::newRow("build-replaces-date") << newDay << u"100"_s << newDay << oldDay << u"100"_s;
+    QTest::newRow("first-upload") << none << none << none << (newDay + u"T00:00:00Z"_s) << newDay;
+    QTest::newRow("newer-upload-same-build") << u"100"_s << u"100"_s << oldDay << newDay << u"100"_s;
+    QTest::newRow("offset-newer-instant") << none << none << u"2025-02-02T00:00:00+02:00"_s
+        << u"2025-02-01T23:00:00Z"_s << oldDay;
+    QTest::newRow("offset-same-instant") << none << none << u"2025-02-01T23:00:00Z"_s
+        << u"2025-02-02T01:00:00+02:00"_s << none;
+    // ODD: Invalid upload dates compare as raw strings and the returned label is truncated.
+    QTest::newRow("invalid-upload") << none << none << newDay << u"unknown upload"_s << u"unknown up"_s;
+    QTest::newRow("older-date-version") << newDay << oldDay << none << none << none;
+    QTest::newRow("upload-outranks-older-date-version") << newDay << oldDay << oldDay << newDay << oldDay;
+    QTest::newRow("newer-date-version-equal-upload") << oldDay << newDay << oldDay << oldDay << newDay;
+    // ODD: A newer date version wins even when the upload date comparison says it is older.
+    QTest::newRow("newer-date-version-older-upload") << oldDay << newDay << newDay << oldDay << newDay;
+    // ODD: A timestamp-shaped version is treated like a build ID rather than a date.
+    QTest::newRow("timestamp-version") << newDay << (oldDay + u"T00:00:00Z"_s)
+        << newDay << oldDay << (oldDay + u"T00:00:00Z"_s);
+}
+
+void PluginTests::pluginDetectUpdate()
+{
+    QFETCH(QString, localVersion);
+    QFETCH(QString, remoteVersion);
+    QFETCH(QString, localUpload);
+    QFETCH(QString, remoteUpload);
+    QFETCH(QString, expected);
+    const SteamidraPlugin plugin({});
+    arachnel::core::LibraryGame local;
+    arachnel::core::CatalogEntry remote;
+    local.version = localVersion;
+    remote.version = remoteVersion;
+    local.uploadDate = localUpload;
+    remote.uploadDate = remoteUpload;
+    const auto result = plugin.detectUpdate(local, remote);
+    QCOMPARE(result.has_value(), !expected.isEmpty());
+    if (result)
+        QCOMPARE(*result, expected);
 }
 
 void PluginTests::depotkitRequestAndProgress()

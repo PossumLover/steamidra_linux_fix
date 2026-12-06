@@ -182,6 +182,7 @@ add_dependencies(steamidra_embed_smoke steamidra_plugin)
 find_package(Qt6 REQUIRED COMPONENTS Test)
 enable_testing()
 add_executable(plugin_tests
+    src/steamidra_plugin.cpp
     src/http_client.cpp
     src/plugin_settings.cpp
     src/catalog_sync.cpp

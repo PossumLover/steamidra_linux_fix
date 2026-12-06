@@ -340,66 +340,73 @@ arachnel::core::InstallAnalysis SteamidraPlugin::analyzeFileNames(const QStringL
                                               false);
 }
 
+namespace {
+
+QDate versionDay(const QString& version)
+{
+    return QDate::fromString(version.left(10), Qt::ISODate);
+}
+
+bool isDateOnlyVersion(const QString& version)
+{
+    return version.size() <= 10 && versionDay(version).isValid();
+}
+
+bool hasNewCatalogVersion(const QString& local, const QString& remote)
+{
+    if (remote.isEmpty() || remote == local)
+        return false;
+    if (local.isEmpty())
+        return true;
+    // A changed buildId beats uploadDate. Two dates fall through.
+    return !(isDateOnlyVersion(remote) && isDateOnlyVersion(local));
+}
+
+bool hasNewerUploadDate(const QString& local, const QString& remote)
+{
+    if (remote.isEmpty())
+        return false;
+    if (local.isEmpty())
+        return true;
+
+    const QDateTime remoteDt = QDateTime::fromString(remote, Qt::ISODate);
+    const QDateTime localDt = QDateTime::fromString(local, Qt::ISODate);
+    if (remoteDt.isValid() && localDt.isValid())
+        return remoteDt > localDt;
+    return remote > local;
+}
+
+bool hasNewerVersionDay(const QString& local, const QString& remote)
+{
+    if (local.isEmpty() || remote.isEmpty() || local == remote)
+        return false;
+    const QDate remoteDay = versionDay(remote);
+    const QDate localDay = versionDay(local);
+    return remoteDay.isValid() && localDay.isValid() && remoteDay > localDay;
+}
+
+} // namespace
+
 std::optional<QString> SteamidraPlugin::detectUpdate(const arachnel::core::LibraryGame& local,
                                                      const arachnel::core::CatalogEntry& remote) const
 {
-    const auto remoteLabel = [&]() -> QString {
-        if (!remote.version.isEmpty())
-            return remote.version;
-        if (!remote.uploadDate.isEmpty())
-            return remote.uploadDate.left(10);
-        return {};
-    };
-
-    // 1) Steam buildId / catalog version changed (preferred over Ryuu updated_date).
-    // Relays now set version=public buildid when known; date-only versions still work.
-    if (!remote.version.isEmpty() && !local.version.isEmpty()
-        && remote.version != local.version) {
-        const bool remoteIsDate = QDate::fromString(remote.version.left(10), Qt::ISODate).isValid()
-                                  && remote.version.size() <= 10;
-        const bool localIsDate = QDate::fromString(local.version.left(10), Qt::ISODate).isValid()
-                                 && local.version.size() <= 10;
-        if (!(remoteIsDate && localIsDate)) {
-            // buildId vs buildId, or buildId vs old date marker → treat as update.
-            return remoteLabel();
-        }
-        // Both dates: fall through to uploadDate compare below.
-    } else if (!remote.version.isEmpty() && local.version.isEmpty()) {
-        return remoteLabel();
+    // Relays set version=public buildid when known. Ryuu's upload date can lag behind
+    // real patches, so prefer buildId changes, then upload dates, then date-only versions.
+    if (hasNewCatalogVersion(local.version, remote.version)
+        || hasNewerUploadDate(local.uploadDate, remote.uploadDate)
+        || hasNewerVersionDay(local.version, remote.version)) {
+        return remote.version.isEmpty() ? remote.uploadDate.left(10) : remote.version;
     }
-
-    // 2) Classic uploadDate compare (Ryuu listing date - can lag behind real patches).
-    if (!remote.uploadDate.isEmpty()) {
-        if (local.uploadDate.isEmpty())
-            return remoteLabel();
-
-        const QDateTime remoteDt = QDateTime::fromString(remote.uploadDate, Qt::ISODate);
-        const QDateTime localDt = QDateTime::fromString(local.uploadDate, Qt::ISODate);
-        bool newer = false;
-        if (remoteDt.isValid() && localDt.isValid())
-            newer = remoteDt > localDt;
-        else
-            newer = remote.uploadDate > local.uploadDate;
-        if (newer)
-            return remoteLabel();
-    }
-
-    // 3) Date-only version compare when uploadDate missing/equal.
-    if (!remote.version.isEmpty() && !local.version.isEmpty() && remote.version != local.version) {
-        const QDate remoteDay = QDate::fromString(remote.version.left(10), Qt::ISODate);
-        const QDate localDay = QDate::fromString(local.version.left(10), Qt::ISODate);
-        if (remoteDay.isValid() && localDay.isValid() && remoteDay > localDay)
-            return remoteLabel();
-    }
-
     return std::nullopt;
 }
 
-arachnel::core::LaunchInfo SteamidraPlugin::launchInfo(const arachnel::core::LibraryGame& local) const
-{
-    arachnel::core::LaunchInfo info;
-    info.workingDirectory = local.installPath;
+namespace {
 
+using arachnel::core::GameLaunchOption;
+using arachnel::core::LaunchInfo;
+
+QString launchAppId(const arachnel::core::LibraryGame& local)
+{
     QString appId = local.steamAppId;
     if (appId.isEmpty() && local.id.startsWith(QStringLiteral("steam-")))
         appId = local.id.mid(6);
@@ -407,211 +414,220 @@ arachnel::core::LaunchInfo SteamidraPlugin::launchInfo(const arachnel::core::Lib
         appId = local.magnetUri;
     if (appId.startsWith(QStringLiteral("steam://app/")))
         appId = appId.mid(QStringLiteral("steam://app/").size());
-    repairOnlineFixBeforeLaunch(local.installPath, appId, m_rootPath);
+    return appId;
+}
 
-    auto applyResolved = [&](const ResolvedLaunchExe& resolved) {
-        if (resolved.path.isEmpty())
-            return false;
-        info.executable = resolved.path;
-        info.workingDirectory = resolved.workingDirectory.isEmpty()
-                                    ? QFileInfo(resolved.path).absolutePath()
-                                    : resolved.workingDirectory;
-        info.arguments = resolved.arguments;
-        return true;
-    };
+QString launchMarkerPath(const QString& installPath)
+{
+    return installPath + QStringLiteral("/.arachnel-steamidra");
+}
 
-    auto parseOptionObj = [](const QJsonObject& obj) -> arachnel::core::GameLaunchOption {
-        arachnel::core::GameLaunchOption opt;
-        opt.id = obj.value(QStringLiteral("id")).toString();
-        opt.title = obj.value(QStringLiteral("title")).toString();
-        opt.executable = obj.value(QStringLiteral("path")).toString();
-        if (opt.executable.isEmpty())
-            opt.executable = obj.value(QStringLiteral("executable")).toString();
-        opt.workingDirectory = obj.value(QStringLiteral("workingDirectory")).toString();
-        for (const auto& a : obj.value(QStringLiteral("arguments")).toArray())
-            opt.arguments.append(a.toString());
-        opt.type = obj.value(QStringLiteral("type")).toString();
-        opt.isDefault = obj.value(QStringLiteral("isDefault")).toBool(false);
-        return opt;
-    };
+QJsonObject readLaunchMarker(QFile& marker)
+{
+    if (!marker.exists() || !marker.open(QIODevice::ReadOnly))
+        return {};
+    const QJsonObject payload = QJsonDocument::fromJson(marker.readAll()).object();
+    marker.close();
+    return payload;
+}
 
-    if (!local.selectedLaunchOptionId.isEmpty()) {
-        const auto opts = launchOptions(local);
-        for (const auto& opt : opts) {
-            if (opt.id == local.selectedLaunchOptionId && !opt.executable.isEmpty()
-                && QFileInfo::exists(opt.executable)) {
-                info.executable = opt.executable;
-                info.workingDirectory = opt.workingDirectory.isEmpty()
-                                            ? QFileInfo(opt.executable).absolutePath()
-                                            : opt.workingDirectory;
-                info.arguments = opt.arguments;
-                return info;
-            }
-        }
+void writeLaunchMarker(QFile& marker, const QJsonObject& payload)
+{
+    if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+}
+
+LaunchInfo executableLaunch(const QString& path, const QString& workingDirectory,
+                            const QStringList& arguments)
+{
+    LaunchInfo info;
+    info.executable = path;
+    info.workingDirectory = workingDirectory.isEmpty() ? QFileInfo(path).absolutePath()
+                                                       : workingDirectory;
+    info.arguments = arguments;
+    return info;
+}
+
+std::optional<LaunchInfo> selectedOptionLaunch(const QVector<GameLaunchOption>& options,
+                                              const QString& selectedId)
+{
+    for (const auto& opt : options) {
+        if (opt.id == selectedId && !opt.executable.isEmpty() && QFileInfo::exists(opt.executable))
+            return executableLaunch(opt.executable, opt.workingDirectory, opt.arguments);
     }
+    return std::nullopt;
+}
 
-    auto tryMarker = [&](bool steamSourceOnly) {
-        const QString markerPath = local.installPath + QStringLiteral("/.arachnel-steamidra");
-        if (!QFileInfo::exists(markerPath))
-            return false;
-        QFile f(markerPath);
-        if (!f.open(QIODevice::ReadOnly))
-            return false;
-        const QJsonObject rootObj = QJsonDocument::fromJson(f.readAll()).object();
-        const QJsonObject launch = rootObj.value(QStringLiteral("launch")).toObject();
-        if (launch.value(QStringLiteral("type")).toString() != QStringLiteral("exe"))
-            return false;
-        if (steamSourceOnly
-            && launch.value(QStringLiteral("source")).toString() != QStringLiteral("steam"))
-            return false;
-        const QString path = launch.value(QStringLiteral("path")).toString();
-        const QString base = QFileInfo(path).fileName();
-        if (base.compare(QStringLiteral("cmd.exe"), Qt::CaseInsensitive) == 0
-            || !QFileInfo::exists(path))
-            return false;
-        info.executable = path;
-        const QString wd = launch.value(QStringLiteral("workingDirectory")).toString();
-        info.workingDirectory =
-            !wd.isEmpty() && QDir(wd).exists() ? wd : QFileInfo(path).absolutePath();
-        const QJsonArray args = launch.value(QStringLiteral("arguments")).toArray();
-        for (const QJsonValue& v : args) {
-            const QString a = v.toString().trimmed();
-            if (!a.isEmpty())
-                info.arguments.append(a);
-        }
-        return true;
-    };
+std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSourceOnly)
+{
+    QFile marker(markerPath);
+    const QJsonObject launch = readLaunchMarker(marker).value(QStringLiteral("launch")).toObject();
+    if (launch.value(QStringLiteral("type")).toString() != QStringLiteral("exe"))
+        return std::nullopt;
+    if (steamSourceOnly && launch.value(QStringLiteral("source")).toString() != QStringLiteral("steam"))
+        return std::nullopt;
 
-    // Cached Steam config.launch from install/embed - skip network.
-    if (tryMarker(true))
+    const QString path = launch.value(QStringLiteral("path")).toString();
+    const QString base = QFileInfo(path).fileName();
+    if (base.compare(QStringLiteral("cmd.exe"), Qt::CaseInsensitive) == 0 || !QFileInfo::exists(path))
+        return std::nullopt;
+
+    const QString wd = launch.value(QStringLiteral("workingDirectory")).toString();
+    const QString workingDirectory = !wd.isEmpty() && QDir(wd).exists() ? wd : QString();
+    QStringList arguments;
+    const QJsonArray args = launch.value(QStringLiteral("arguments")).toArray();
+    for (const QJsonValue& value : args) {
+        const QString arg = value.toString().trimmed();
+        if (!arg.isEmpty())
+            arguments.append(arg);
+    }
+    return executableLaunch(path, workingDirectory, arguments);
+}
+
+void cacheResolvedLaunch(const QString& markerPath, const ResolvedLaunchExe& resolved,
+                         const QString& appId)
+{
+    QFile marker(markerPath);
+    QJsonObject payload = readLaunchMarker(marker);
+    QJsonObject launch;
+    launch.insert(QStringLiteral("type"), QStringLiteral("exe"));
+    launch.insert(QStringLiteral("path"), resolved.path);
+    if (!resolved.workingDirectory.isEmpty())
+        launch.insert(QStringLiteral("workingDirectory"), resolved.workingDirectory);
+    if (!resolved.arguments.isEmpty())
+        launch.insert(QStringLiteral("arguments"), QJsonArray::fromStringList(resolved.arguments));
+    launch.insert(QStringLiteral("source"), resolved.source);
+    payload.insert(QStringLiteral("launch"), launch);
+    if (!appId.isEmpty())
+        payload.insert(QStringLiteral("appid"), appId);
+    writeLaunchMarker(marker, payload);
+}
+
+LaunchInfo steamFallbackLaunch(const QString& installPath, const QString& appId)
+{
+    LaunchInfo info;
+    info.workingDirectory = installPath;
+    if (appId.isEmpty())
         return info;
 
+    const QString steamExe = steamExecutablePath();
+    if (!steamExe.isEmpty()) {
+        info.executable = steamExe;
+        info.workingDirectory = QFileInfo(steamExe).absolutePath();
+    } else {
+        info.executable = QStringLiteral("steam");
+    }
+    info.arguments = {QStringLiteral("steam://rungameid/%1").arg(appId)};
+    return info;
+}
+
+GameLaunchOption parseLaunchOption(const QJsonObject& obj)
+{
+    GameLaunchOption opt;
+    opt.id = obj.value(QStringLiteral("id")).toString();
+    opt.title = obj.value(QStringLiteral("title")).toString();
+    opt.executable = obj.value(QStringLiteral("path")).toString();
+    if (opt.executable.isEmpty())
+        opt.executable = obj.value(QStringLiteral("executable")).toString();
+    opt.workingDirectory = obj.value(QStringLiteral("workingDirectory")).toString();
+    for (const auto& arg : obj.value(QStringLiteral("arguments")).toArray())
+        opt.arguments.append(arg.toString());
+    opt.type = obj.value(QStringLiteral("type")).toString();
+    opt.isDefault = obj.value(QStringLiteral("isDefault")).toBool(false);
+    return opt;
+}
+
+QVector<GameLaunchOption> cachedLaunchOptions(const QString& markerPath)
+{
+    QFile marker(markerPath);
+    const QJsonArray options = readLaunchMarker(marker).value(QStringLiteral("launchOptions")).toArray();
+    QVector<GameLaunchOption> out;
+    for (const auto& value : options) {
+        if (!value.isObject())
+            continue;
+        const auto opt = parseLaunchOption(value.toObject());
+        if (!opt.executable.isEmpty() && QFileInfo::exists(opt.executable))
+            out.append(opt);
+    }
+    return out;
+}
+
+void cacheLaunchOptions(const QString& markerPath, const QVector<GameLaunchOption>& options)
+{
+    QFile marker(markerPath);
+    QJsonObject payload = readLaunchMarker(marker);
+    QJsonArray optionsArray;
+    for (const auto& opt : options) {
+        QJsonObject row;
+        row.insert(QStringLiteral("id"), opt.id);
+        row.insert(QStringLiteral("title"), opt.title);
+        row.insert(QStringLiteral("path"), opt.executable);
+        row.insert(QStringLiteral("workingDirectory"), opt.workingDirectory);
+        row.insert(QStringLiteral("arguments"), QJsonArray::fromStringList(opt.arguments));
+        row.insert(QStringLiteral("type"), opt.type);
+        row.insert(QStringLiteral("isDefault"), opt.isDefault);
+        optionsArray.append(row);
+    }
+    payload.insert(QStringLiteral("launchOptions"), optionsArray);
+    writeLaunchMarker(marker, payload);
+}
+
+} // namespace
+
+arachnel::core::LaunchInfo SteamidraPlugin::launchInfo(const arachnel::core::LibraryGame& local) const
+{
+    const QString appId = launchAppId(local);
+    repairOnlineFixBeforeLaunch(local.installPath, appId, m_rootPath);
+
+    if (!local.selectedLaunchOptionId.isEmpty()) {
+        if (const auto selected = selectedOptionLaunch(launchOptions(local), local.selectedLaunchOptionId))
+            return *selected;
+    }
+
+    const QString markerPath = launchMarkerPath(local.installPath);
+    // Cached Steam config.launch from install/embed - skip network.
+    if (const auto cached = markerLaunch(markerPath, true))
+        return *cached;
+
     const ResolvedLaunchExe resolved = resolveInstallLaunch(local.installPath, appId);
-    if (applyResolved(resolved)) {
+    if (!resolved.path.isEmpty()) {
+        auto info = executableLaunch(resolved.path, resolved.workingDirectory, resolved.arguments);
         // Refresh marker so later launches skip the steamcmd round-trip.
-        const QString markerPath = local.installPath + QStringLiteral("/.arachnel-steamidra");
-        QJsonObject payload;
-        QFile marker(markerPath);
-        if (marker.exists() && marker.open(QIODevice::ReadOnly)) {
-            payload = QJsonDocument::fromJson(marker.readAll()).object();
-            marker.close();
-        }
-        QJsonObject launch;
-        launch.insert(QStringLiteral("type"), QStringLiteral("exe"));
-        launch.insert(QStringLiteral("path"), resolved.path);
-        if (!resolved.workingDirectory.isEmpty())
-            launch.insert(QStringLiteral("workingDirectory"), resolved.workingDirectory);
-        if (!resolved.arguments.isEmpty())
-            launch.insert(QStringLiteral("arguments"),
-                          QJsonArray::fromStringList(resolved.arguments));
-        launch.insert(QStringLiteral("source"), resolved.source);
-        payload.insert(QStringLiteral("launch"), launch);
-        if (!appId.isEmpty())
-            payload.insert(QStringLiteral("appid"), appId);
-        if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        cacheResolvedLaunch(markerPath, resolved, appId);
         return info;
     }
 
     // Legacy heuristic markers (may still be wrong; last resort before steam://).
-    if (tryMarker(false))
-        return info;
+    if (const auto legacy = markerLaunch(markerPath, false))
+        return *legacy;
 
-    if (!appId.isEmpty()) {
-        const QString steamExe = steamExecutablePath();
-        if (!steamExe.isEmpty()) {
-            info.executable = steamExe;
-            info.workingDirectory = QFileInfo(steamExe).absolutePath();
-        } else {
-            info.executable = QStringLiteral("steam");
-        }
-        info.arguments = {QStringLiteral("steam://rungameid/%1").arg(appId)};
-    }
-    return info;
+    return steamFallbackLaunch(local.installPath, appId);
 }
 
 QVector<arachnel::core::GameLaunchOption> SteamidraPlugin::launchOptions(
     const arachnel::core::LibraryGame& local) const
 {
-    QVector<arachnel::core::GameLaunchOption> out;
     if (local.installPath.isEmpty() || !QDir(local.installPath).exists())
+        return {};
+
+    const QString markerPath = launchMarkerPath(local.installPath);
+    auto out = cachedLaunchOptions(markerPath);
+    if (!out.isEmpty())
         return out;
 
-    const QString markerPath = local.installPath + QStringLiteral("/.arachnel-steamidra");
-    if (QFileInfo::exists(markerPath)) {
-        QFile f(markerPath);
-        if (f.open(QIODevice::ReadOnly)) {
-            const QJsonObject rootObj = QJsonDocument::fromJson(f.readAll()).object();
-            const QJsonArray arr = rootObj.value(QStringLiteral("launchOptions")).toArray();
-            for (const auto& v : arr) {
-                if (!v.isObject())
-                    continue;
-                const QJsonObject o = v.toObject();
-                arachnel::core::GameLaunchOption opt;
-                opt.id = o.value(QStringLiteral("id")).toString();
-                opt.title = o.value(QStringLiteral("title")).toString();
-                opt.executable = o.value(QStringLiteral("path")).toString();
-                if (opt.executable.isEmpty())
-                    opt.executable = o.value(QStringLiteral("executable")).toString();
-                opt.workingDirectory = o.value(QStringLiteral("workingDirectory")).toString();
-                for (const auto& a : o.value(QStringLiteral("arguments")).toArray())
-                    opt.arguments.append(a.toString());
-                opt.type = o.value(QStringLiteral("type")).toString();
-                opt.isDefault = o.value(QStringLiteral("isDefault")).toBool(false);
-                if (!opt.executable.isEmpty() && QFileInfo::exists(opt.executable))
-                    out.append(opt);
-            }
-            if (!out.isEmpty())
-                return out;
-        }
+    const auto steamOpts = collectLaunchOptions(local.installPath, launchAppId(local));
+    for (const auto& opt : steamOpts) {
+        out.append(GameLaunchOption{.id = opt.id,
+                                    .title = opt.title,
+                                    .executable = opt.path,
+                                    .workingDirectory = opt.workingDirectory,
+                                    .arguments = opt.arguments,
+                                    .type = opt.type,
+                                    .isDefault = opt.isDefault});
     }
-
-    QString appId = local.steamAppId;
-    if (appId.isEmpty() && local.id.startsWith(QStringLiteral("steam-")))
-        appId = local.id.mid(6);
-    if (appId.isEmpty())
-        appId = local.magnetUri;
-    if (appId.startsWith(QStringLiteral("steam://app/")))
-        appId = appId.mid(QStringLiteral("steam://app/").size());
-
-    const QVector<SteamLaunchOption> steamOpts = collectLaunchOptions(local.installPath, appId);
-    if (!steamOpts.isEmpty()) {
-        for (const auto& s : steamOpts) {
-            arachnel::core::GameLaunchOption opt;
-            opt.id = s.id;
-            opt.title = s.title;
-            opt.executable = s.path;
-            opt.workingDirectory = s.workingDirectory;
-            opt.arguments = s.arguments;
-            opt.type = s.type;
-            opt.isDefault = s.isDefault;
-            out.append(opt);
-        }
-
-        // Persist discovered options into marker for instant future lookups
-        QJsonObject payload;
-        QFile marker(markerPath);
-        if (marker.exists() && marker.open(QIODevice::ReadOnly)) {
-            payload = QJsonDocument::fromJson(marker.readAll()).object();
-            marker.close();
-        }
-        QJsonArray optionsArr;
-        for (const auto& opt : steamOpts) {
-            QJsonObject o;
-            o.insert(QStringLiteral("id"), opt.id);
-            o.insert(QStringLiteral("title"), opt.title);
-            o.insert(QStringLiteral("path"), opt.path);
-            o.insert(QStringLiteral("workingDirectory"), opt.workingDirectory);
-            o.insert(QStringLiteral("arguments"), QJsonArray::fromStringList(opt.arguments));
-            o.insert(QStringLiteral("type"), opt.type);
-            o.insert(QStringLiteral("isDefault"), opt.isDefault);
-            optionsArr.append(o);
-        }
-        payload.insert(QStringLiteral("launchOptions"), optionsArr);
-        if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
-    }
-
+    // Persist discovered options into marker for instant future lookups.
+    if (!out.isEmpty())
+        cacheLaunchOptions(markerPath, out);
     return out;
 }
 
