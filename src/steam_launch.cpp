@@ -1,6 +1,5 @@
-#include "steam_launch.h"
+#include "steam_launch_internal.h"
 
-#include "http_client.h"
 #include "online_fix_embed.h"
 
 #include <QDir>
@@ -67,13 +66,13 @@ QString resolveUnderInstall(const QString& installPath, const QString& relative)
     return hits == 1 ? only : QString();
 }
 
-QJsonObject fetchSteamcmdApp(const QString& appid)
+QJsonObject fetchSteamcmdApp(const QString& appid, const SteamInfoGet& get = httpGetJsonBytes)
 {
     const QString id = appid.trimmed();
     if (id.isEmpty())
         return {};
     QString err;
-    const QByteArray raw = httpGetJsonBytes(
+    const QByteArray raw = get(
         QStringLiteral("https://api.steamcmd.net/v1/info/%1").arg(id), 45000, {}, &err);
     if (raw.isEmpty())
         return {};
@@ -205,11 +204,17 @@ ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString
 
 QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, const QString& appid)
 {
+    return collectLaunchOptions(installPath, appid, httpGetJsonBytes);
+}
+
+QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, const QString& appid,
+                                               const SteamInfoGet& get)
+{
     if (installPath.isEmpty() || !QDir(installPath).exists())
         return {};
 
     if (!appid.trimmed().isEmpty()) {
-        const QJsonObject app = fetchSteamcmdApp(appid);
+        const QJsonObject app = fetchSteamcmdApp(appid, get);
         const QJsonObject launchMap =
             app.value(QStringLiteral("config")).toObject().value(QStringLiteral("launch")).toObject();
         if (!launchMap.isEmpty()) {

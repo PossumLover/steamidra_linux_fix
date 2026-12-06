@@ -1,0 +1,40 @@
+#pragma once
+
+#include "http_client.h"
+#include "install_pipeline.h"
+
+#include <QHash>
+#include <QSet>
+
+#include <functional>
+
+class QDir;
+class QJsonArray;
+
+namespace steamidra {
+
+struct LuaParsed {
+    QMap<QString, QString> depots;
+    QMap<QString, QString> manifests;
+    // Steam's lowercase per-depot config.oslist; absent or empty means shared.
+    QHash<QString, QString> depotOsList;
+};
+
+void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAllDlc,
+                         const QSet<QString>& selectedDlcAppIds,
+                         const SteamInfoGet& get = httpGetJsonBytes);
+void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
+                            const QJsonArray& depots, const std::function<bool()>& rootStillSafe,
+                            const std::function<void()>& checkCancelled);
+void reconcileInventory(const QString& installPath, QJsonObject inventory,
+                        const std::function<void()>& checkCancelled,
+                        const std::function<bool()>& beginCleanup);
+using DepotkitDownload = std::function<decltype(depotkit_download)>;
+QJsonObject runDepotkit(
+    const QString& appid, const LuaParsed& parsed, const QString& dest, const QString& staging,
+    const QString& depotOs, bool forceUpdate,
+    const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
+    const std::function<bool()>& shouldCancel, depotkit_control* externalCtrl,
+    const DepotkitDownload& download = depotkit_download);
+
+} // namespace steamidra

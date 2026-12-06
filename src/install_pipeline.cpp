@@ -1,6 +1,5 @@
-#include "install_pipeline.h"
+#include "install_pipeline_internal.h"
 
-#include "http_client.h"
 #include "online_fix_embed.h"
 #include "steam_launch.h"
 #include "zip_local.h"
@@ -99,14 +98,6 @@ bool extractZipToDir(const QString& zipPath, const QString& destDir)
     return tar.waitForFinished(600000) && tar.exitCode() == 0;
 #endif
 }
-
-struct LuaParsed {
-    QMap<QString, QString> depots;
-    QMap<QString, QString> manifests;
-    /** Steam's per-depot `config.oslist` (lowercase, e.g. "windows", "linux"), from
-     *  steamcmd. Absent or empty = shared depot. Filled by filterPrimaryDepots(). */
-    QHash<QString, QString> depotOsList;
-};
 
 LuaParsed parseLua(const QString& text)
 {
@@ -302,8 +293,10 @@ void adoptStagingManifests(const QString& staging, LuaParsed& parsed)
     }
 }
 
+} // namespace
+
 void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAllDlc,
-                         const QSet<QString>& selectedDlcAppIds)
+                         const QSet<QString>& selectedDlcAppIds, const SteamInfoGet& get)
 {
     QMap<QString, QString> depots = parsed.depots;
     // App unlock key is not a content depot - downloading it needs no local manifest and fails.
@@ -311,7 +304,7 @@ void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAl
 
     QHash<QString, QString> depotToDlc;
     QString err;
-    const QByteArray raw = httpGetJsonBytes(
+    const QByteArray raw = get(
         QStringLiteral("https://api.steamcmd.net/v1/info/%1").arg(appid), 45000, {}, &err);
     if (!raw.isEmpty()) {
         const QJsonObject root = QJsonDocument::fromJson(raw).object();
@@ -390,6 +383,8 @@ void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAl
     }
     parsed.depots = depots;
 }
+
+namespace {
 
 QSet<QString> selectedDlcAppIds(const QStringList& selectedAddonIds)
 {
@@ -539,10 +534,7 @@ void collectManifestFile(const char* name, uint64_t size, const uint8_t* sha1, u
     entries.files.append(file);
 }
 
-QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QString& dest,
-                 const QString& staging, const QString& depotOs, bool forceUpdate,
-                 const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
-                 const std::function<bool()>& shouldCancel, depotkit_control* externalCtrl)
+QStringList depotkitDepotIds(const QString& appid, const LuaParsed& parsed)
 {
     QStringList depotIds = parsed.depots.keys();
     if (depotIds.isEmpty())
@@ -550,7 +542,11 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     depotIds.removeAll(appid);
     if (depotIds.isEmpty())
         throw std::runtime_error("No depot IDs - cannot download");
+    return depotIds;
+}
 
+uint32_t depotkitPlatformFlags(const QString& depotOs)
+{
     uint32_t wantFlags = 1u; // windows
     if (depotOs.compare(QStringLiteral("linux"), Qt::CaseInsensitive) == 0)
         wantFlags = 2u;
@@ -564,14 +560,20 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
         wantFlags = 1u;
     }
 #endif
+    return wantFlags;
+}
 
-    struct Cand {
-        QString depotId;
-        QString key;
-        QString manifestPath;
-        uint32_t plat = 0;
-    };
-    std::vector<Cand> cands;
+struct DepotCandidate {
+    QString depotId;
+    QString key;
+    QString manifestPath;
+    uint32_t plat = 0;
+};
+
+std::vector<DepotCandidate> findDepotCandidates(const QStringList& depotIds,
+                                               const LuaParsed& parsed, const QString& staging)
+{
+    std::vector<DepotCandidate> cands;
     cands.reserve(static_cast<size_t>(depotIds.size()));
 
     for (const QString& depotId : depotIds) {
@@ -582,7 +584,7 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
             findStagingManifest(staging, depotId, parsed.manifests.value(depotId));
         if (mf.isEmpty())
             continue; // anonymous CDN cannot fetch without local manifest
-        Cand c;
+        DepotCandidate c;
         c.depotId = depotId;
         c.key = key.toLower();
         c.manifestPath = mf;
@@ -600,7 +602,26 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     if (cands.empty())
         throw std::runtime_error(
             "No downloadable depots with local manifests (anonymous CDN needs them)");
+    return cands;
+}
 
+bool steamSaysOtherOs(const LuaParsed& parsed, const QString& depotId, const QString& wantOsName)
+{
+    const QString oslist = parsed.depotOsList.value(depotId);
+    if (oslist.isEmpty())
+        return false;
+    const QStringList oses = oslist.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString& os : oses) {
+        if (os.trimmed() == wantOsName)
+            return false;
+    }
+    return true;
+}
+
+std::vector<DepotCandidate> matchDepotCandidates(const std::vector<DepotCandidate>& cands,
+                                                const LuaParsed& parsed, uint32_t wantFlags,
+                                                const QString& wantOsName)
+{
     // Steam says which OS each depot is for; trust that over the manifest hint.
     // The hint is guessed from file contents and comes back 0 ("unknown") for a
     // plain Linux depot, which the check below then lets through. Core Keeper
@@ -609,24 +630,9 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     // the Unix code path under Proton, System.Random could not initialise, and the
     // game sat on its loading screen forever - on Windows hosts as well as Linux.
     // Depots with no oslist are shared content and are kept, as the worker does.
-    const QString wantOsName = wantFlags == 2u   ? QStringLiteral("linux")
-                               : wantFlags == 4u ? QStringLiteral("macos")
-                                                 : QStringLiteral("windows");
-    auto steamSaysOtherOs = [&](const QString& depotId) {
-        const QString oslist = parsed.depotOsList.value(depotId);
-        if (oslist.isEmpty())
-            return false;
-        const QStringList oses = oslist.split(QLatin1Char(','), Qt::SkipEmptyParts);
-        for (const QString& os : oses) {
-            if (os.trimmed() == wantOsName)
-                return false;
-        }
-        return true;
-    };
-
-    std::vector<Cand> matched;
-    for (const Cand& c : cands) {
-        if (steamSaysOtherOs(c.depotId)) {
+    std::vector<DepotCandidate> matched;
+    for (const DepotCandidate& c : cands) {
+        if (steamSaysOtherOs(parsed, c.depotId, wantOsName)) {
             qInfo().noquote() << "[steamidra] skip depot" << c.depotId << "oslist"
                               << parsed.depotOsList.value(c.depotId) << "wantOs" << wantOsName;
             continue;
@@ -639,17 +645,23 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
         matched = cands;
     // Do not prefer "exclusive" OS matches. That dropped Isaac DLC depots whose
     // platform hint is multi-bit or unknown while base 250902 is exclusive windows.
+    return matched;
+}
 
+void requireAvailableDepots(const QStringList& depotIds, const std::vector<DepotCandidate>& cands,
+                            const LuaParsed& parsed, const QString& wantOsName)
+{
     // A depot this OS needs that the source has no key or manifest for. Downloading the
     // rest anyway updated the executable depot and left the shared content on the old
     // build - a game that crashes or won't start, reported as a successful update. Stop
     // before anything is written so the old build stays intact and playable.
     QStringList missing;
     for (const QString& depotId : depotIds) {
-        if (steamSaysOtherOs(depotId))
+        if (steamSaysOtherOs(parsed, depotId, wantOsName))
             continue;
-        const bool available = std::any_of(cands.begin(), cands.end(),
-                                           [&](const Cand& c) { return c.depotId == depotId; });
+        const bool available = std::any_of(cands.begin(), cands.end(), [&](const DepotCandidate& c) {
+            return c.depotId == depotId;
+        });
         if (!available)
             missing.append(depotId);
     }
@@ -662,26 +674,31 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
                 .arg(missing.join(QStringLiteral(", ")))
                 .toStdString());
     }
+}
 
+QStringList logMatchedDepots(const std::vector<DepotCandidate>& matched, const QString& depotOs,
+                             size_t candidateCount)
+{
     QStringList matchedIds;
     matchedIds.reserve(static_cast<int>(matched.size()));
-    for (const Cand& c : matched)
+    for (const DepotCandidate& c : matched)
         matchedIds.append(c.depotId);
     qInfo().noquote() << "[steamidra] depotkit matched" << matchedIds.join(QLatin1Char(','))
-                      << "wantOs" << depotOs << "cands" << int(cands.size());
+                      << "wantOs" << depotOs << "cands" << int(candidateCount);
+    return matchedIds;
+}
 
-    // Take C string pointers only after every QByteArray sits in its final
-    // element. constData() dies if the vector grows. A selected DLC keeps
-    // every lua depot, so this list is much larger than a base-game install.
-    // depotkit writes through manifest_path, key_hex, and install_dir.
-    struct DepotBytes {
-        uint32_t depotId = 0;
-        QByteArray path;
-        QByteArray key;
-    };
+struct DepotBytes {
+    uint32_t depotId = 0;
+    QByteArray path;
+    QByteArray key;
+};
+
+std::vector<DepotBytes> encodeDepotArguments(const std::vector<DepotCandidate>& matched)
+{
     std::vector<DepotBytes> held;
     held.reserve(matched.size());
-    for (const Cand& c : matched) {
+    for (const DepotCandidate& c : matched) {
         if (c.manifestPath.isEmpty() || c.key.size() != 64 || c.depotId.isEmpty())
             continue;
         bool idOk = false;
@@ -699,7 +716,12 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     if (held.empty())
         throw std::runtime_error(
             "No downloadable depots with local manifests (anonymous CDN needs them)");
+    return held;
+}
 
+std::vector<depotkit_depot> borrowDepotArguments(const std::vector<DepotBytes>& held)
+{
+    // Take pointers only once the backing byte arrays are in their final slots.
     std::vector<depotkit_depot> depots(held.size());
     for (size_t i = 0; i < held.size(); ++i) {
         depotkit_depot d{};
@@ -710,13 +732,23 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
             throw std::runtime_error("depotkit handoff missing path or key");
         depots[i] = d;
     }
+    return depots;
+}
 
+QByteArray encodeInstallDirectory(const QString& dest)
+{
     const QString nativeDest = QDir::toNativeSeparators(dest.trimmed());
     if (nativeDest.isEmpty())
         throw std::runtime_error("Install path is empty");
     const QByteArray installDir = nativeDest.toUtf8();
     if (installDir.isEmpty() || !installDir.constData())
         throw std::runtime_error("Install path is empty");
+    return installDir;
+}
+
+depotkit_request buildDepotkitRequest(const QString& appid, const std::vector<depotkit_depot>& depots,
+                                    const QByteArray& installDir)
+{
     depotkit_request req{};
     req.app_id = appid.toUInt();
     req.depots = depots.data();
@@ -727,8 +759,15 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     // Always SHA1-check existing files. Size-only skip treats SetEndOfFile stubs as done.
     req.validate = 1;
     req.cell_id = 0;
-    (void)forceUpdate;
+    return req;
+}
 
+bool downloadAndDetectSkippedDepots(
+    const depotkit_request& req,
+    const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
+    const std::function<bool()>& shouldCancel, depotkit_control* externalCtrl,
+    const DepotkitDownload& download)
+{
     const bool ownsCtrl = externalCtrl == nullptr;
     depotkit_control* ctrl = externalCtrl ? externalCtrl : depotkit_control_create();
     if (!ctrl)
@@ -746,8 +785,8 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
     }
 
     emitProgress(onProgress, 1,
-                 QStringLiteral("Steam CDN · %1 depot(s)…").arg(depots.size()));
-    const depotkit_result rc = depotkit_download(&req, depotkitProgressThunk, &bridge, ctrl);
+                 QStringLiteral("Steam CDN · %1 depot(s)…").arg(req.depot_count));
+    const depotkit_result rc = download(&req, depotkitProgressThunk, &bridge, ctrl);
     if (ownsCtrl)
         depotkit_control_destroy(ctrl);
 
@@ -759,31 +798,41 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
                                 : bridge.lastDetail;
         qWarning().noquote() << "[steamidra] depotkit failed" << why;
         throw std::runtime_error(
-            QStringLiteral("depotkit failed: %1").arg(why).toStdString());
+             QStringLiteral("depotkit failed: %1").arg(why).toStdString());
     }
+    return bridge.skippedDepot;
+}
 
+bool hasCompleteDepotkitDownload(const QStringList& depotIds, const QStringList& matchedIds,
+                                 const LuaParsed& parsed, const QString& wantOsName,
+                                 bool skippedDepot, size_t heldCount, size_t matchedCount)
+{
     // Explicitly excluded OS depots are outside the request. A missing or
     // unmatchable depot for the selected OS makes the inventory incomplete.
     for (const QString& depotId : depotIds) {
-        if (!steamSaysOtherOs(depotId) && !matchedIds.contains(depotId)) {
+        if (!steamSaysOtherOs(parsed, depotId, wantOsName) && !matchedIds.contains(depotId)) {
             qWarning().noquote() << "[steamidra] keeping file inventory: skipped depot" << depotId;
-            return {};
+            return false;
         }
     }
     // depotkit skips a depot whose manifest it cannot load and still returns OK once any
     // other depot loaded: the install now mixes builds, so it must not count as done.
-    if (bridge.skippedDepot) {
+    if (skippedDepot) {
         qWarning() << "[steamidra] depotkit skipped a depot: download incomplete";
         throw std::runtime_error(
             "Part of this game could not be downloaded (a depot's file list was unreadable). "
             "Try again later, then run Verify files.");
     }
-    if (held.size() != matched.size()) {
+    if (heldCount != matchedCount) {
         qWarning() << "[steamidra] keeping file inventory: incomplete depot download";
-        return {};
+        return false;
     }
+    return true;
+}
 
-    QJsonArray inventoryDepots;
+bool listDownloadedDepots(const std::vector<depotkit_depot>& depots,
+                          const std::function<bool()>& shouldCancel, QJsonArray& inventoryDepots)
+{
     for (const depotkit_depot& depot : depots) {
         if (shouldCancel && shouldCancel())
             throw std::runtime_error("Cancelled");
@@ -800,22 +849,27 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
             || manifestDepotId != depot.depot_id) {
             qWarning() << "[steamidra] keeping file inventory: unreadable file list for depot"
                        << depot.depot_id;
-            return {};
+            return false;
         }
         inventoryDepots.append(QJsonObject{
             {QStringLiteral("depotId"), QString::number(depot.depot_id)},
             {QStringLiteral("manifestId"), QString::number(static_cast<qulonglong>(manifestId))},
             {QStringLiteral("files"), entries.files}});
     }
+    return true;
+}
 
+QJsonArray listOtherOsFiles(const std::vector<DepotCandidate>& cands, const QStringList& matchedIds,
+                           const LuaParsed& parsed, const QString& wantOsName)
+{
     // What the depots Steam marks for another OS ship. Before the oslist check above,
     // those depots were installed over the Windows build (Core Keeper's 1621692,
     // Valheim's 892971/892973), and nothing tracked their files, so a verify never
     // removed them and Sprout kept flagging the install as holding another platform's
     // files. reconcileInventory() removes the ones the selected depots do not ship.
     QJsonArray otherOsFiles;
-    for (const Cand& c : cands) {
-        if (!steamSaysOtherOs(c.depotId) || matchedIds.contains(c.depotId))
+    for (const DepotCandidate& c : cands) {
+        if (!steamSaysOtherOs(parsed, c.depotId, wantOsName) || matchedIds.contains(c.depotId))
             continue;
         bool idOk = false;
         const qulonglong depotNum = c.depotId.toULongLong(&idOk);
@@ -839,7 +893,42 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
         for (const QJsonValue& entry : entries.files)
             otherOsFiles.append(entry);
     }
+    return otherOsFiles;
+}
 
+} // namespace
+
+QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QString& dest,
+                        const QString& staging, const QString& depotOs, bool forceUpdate,
+                        const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
+                        const std::function<bool()>& shouldCancel, depotkit_control* externalCtrl,
+                        const DepotkitDownload& download)
+{
+    const QStringList depotIds = depotkitDepotIds(appid, parsed);
+    const uint32_t wantFlags = depotkitPlatformFlags(depotOs);
+    const auto cands = findDepotCandidates(depotIds, parsed, staging);
+    const QString wantOsName = wantFlags == 2u   ? QStringLiteral("linux")
+                               : wantFlags == 4u ? QStringLiteral("macos")
+                                                 : QStringLiteral("windows");
+    const auto matched = matchDepotCandidates(cands, parsed, wantFlags, wantOsName);
+    requireAvailableDepots(depotIds, cands, parsed, wantOsName);
+    const QStringList matchedIds = logMatchedDepots(matched, depotOs, cands.size());
+
+    const auto held = encodeDepotArguments(matched);
+    const auto depots = borrowDepotArguments(held);
+    const QByteArray installDir = encodeInstallDirectory(dest);
+    const depotkit_request req = buildDepotkitRequest(appid, depots, installDir);
+    (void)forceUpdate;
+    const bool skippedDepot =
+        downloadAndDetectSkippedDepots(req, onProgress, shouldCancel, externalCtrl, download);
+    if (!hasCompleteDepotkitDownload(depotIds, matchedIds, parsed, wantOsName, skippedDepot,
+                                     held.size(), matched.size()))
+        return {};
+
+    QJsonArray inventoryDepots;
+    if (!listDownloadedDepots(depots, shouldCancel, inventoryDepots))
+        return {};
+    const QJsonArray otherOsFiles = listOtherOsFiles(cands, matchedIds, parsed, wantOsName);
     QJsonObject inventory{{QStringLiteral("version"), 1},
                           {QStringLiteral("appId"), appid},
                           {QStringLiteral("os"), wantOsName},
@@ -849,6 +938,8 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
         inventory.insert(QStringLiteral("otherOsFiles"), otherOsFiles);
     return inventory;
 }
+
+namespace {
 
 QString inventoryPathKey(const QString& path)
 {
@@ -1107,6 +1198,8 @@ bool isUnprotectedAppIdFile(const QString& path)
            && !isProtectedInventoryPath(path.left(slash));
 }
 
+} // namespace
+
 void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
                             const QJsonArray& depots, const std::function<bool()>& rootStillSafe,
                             const std::function<void()>& checkCancelled)
@@ -1247,48 +1340,36 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
     }
 }
 
-void reconcileInventory(const QString& installPath, QJsonObject inventory,
-                        const std::function<void()>& checkCancelled,
-                        const std::function<bool()>& beginCleanup)
+namespace {
+
+bool readPreviousInventory(const QString& markerPath, const QString& appid,
+                           QJsonArray& oldDepots, QJsonArray& oldPending)
 {
-    const QJsonArray otherOsFiles = inventory.take(QStringLiteral("otherOsFiles")).toArray();
-    const QFileInfo install(QDir::cleanPath(installPath));
-    const QString canonicalRoot = install.canonicalFilePath();
-    if (!install.isDir() || canonicalRoot.isEmpty() || isLinkOrReparsePoint(install)) {
-        qWarning().noquote() << "[steamidra] unsafe file inventory root" << installPath;
-        return;
-    }
-    const auto rootStillSafe = [&]() {
-        const QFileInfo current(install.absoluteFilePath());
-        return !isLinkOrReparsePoint(current) && current.canonicalFilePath() == canonicalRoot;
-    };
-    const QDir root(canonicalRoot);
-    const QString markerPath = root.filePath(QStringLiteral(".arachnel-steamidra-files"));
     const QFileInfo markerInfo(markerPath);
     if (isLinkOrReparsePoint(markerInfo) || (markerInfo.exists() && !markerInfo.isFile())) {
         qWarning().noquote() << "[steamidra] unsafe file inventory" << markerPath;
-        return;
+        return false;
     }
 
-    QJsonArray oldDepots;
-    QJsonArray oldPending;
     if (markerInfo.exists()) {
         QFile marker(markerPath);
         if (!marker.open(QIODevice::ReadOnly)) {
             qWarning().noquote() << "[steamidra] cannot read file inventory" << marker.errorString();
-            return;
+            return false;
         }
         const QJsonObject previous = QJsonDocument::fromJson(marker.readAll()).object();
-        if (marker.error() != QFileDevice::NoError
-            || !validPreviousInventory(previous, inventory.value(QStringLiteral("appId")).toString())) {
+        if (marker.error() != QFileDevice::NoError || !validPreviousInventory(previous, appid)) {
             qWarning().noquote() << "[steamidra] invalid file inventory" << markerPath;
-            return;
+            return false;
         }
         oldDepots = previous.value(QStringLiteral("depots")).toArray();
         oldPending = previous.value(QStringLiteral("pending")).toArray();
     }
+    return true;
+}
 
-    QJsonArray depots = inventory.value(QStringLiteral("depots")).toArray();
+QJsonArray mergeInventoryDepots(QJsonArray depots, const QJsonArray& oldDepots)
+{
     QSet<QString> updatedDepots;
     for (const QJsonValue& value : depots)
         updatedDepots.insert(value.toObject().value(QStringLiteral("depotId")).toString());
@@ -1297,7 +1378,12 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
         if (!updatedDepots.contains(value.toObject().value(QStringLiteral("depotId")).toString()))
             depots.append(value);
     }
+    return depots;
+}
 
+QSet<QString> currentInventoryPaths(const QJsonArray& depots,
+                                    const std::function<void()>& checkCancelled)
+{
     QSet<QString> currentPaths;
     for (const QJsonValue& value : depots) {
         for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray()) {
@@ -1306,9 +1392,19 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
             currentPaths.insert(inventoryPathKey(path));
         }
     }
+    return currentPaths;
+}
 
+struct StaleInventory {
     QHash<QString, QJsonObject> stale;
     QSet<QString> disputed;
+};
+
+StaleInventory collectStaleInventory(const QJsonArray& oldDepots, const QJsonArray& oldPending,
+                                     const QSet<QString>& currentPaths,
+                                     const std::function<void()>& checkCancelled)
+{
+    StaleInventory result;
     const auto collectStale = [&](const QJsonArray& files) {
         for (const QJsonValue& entry : files) {
             checkCancelled();
@@ -1317,83 +1413,127 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
             const QString key = inventoryPathKey(path);
             if (currentPaths.contains(key) || isProtectedInventoryPath(path))
                 continue;
-            const auto existing = stale.constFind(key);
-            if (existing == stale.constEnd())
-                stale.insert(key, file);
+            const auto existing = result.stale.constFind(key);
+            if (existing == result.stale.constEnd())
+                result.stale.insert(key, file);
             else if (*existing != file)
-                disputed.insert(key);
+                result.disputed.insert(key);
         }
     };
     for (const QJsonValue& value : oldDepots)
         collectStale(value.toObject().value(QStringLiteral("files")).toArray());
     collectStale(oldPending);
+    return result;
+}
+
+struct InventoryAliases {
+#if defined(Q_OS_WIN)
+    QSet<QString> current;
+    QHash<QString, QString> stale;
+    QString resolvedRoot;
+#endif
+};
 
 #if defined(Q_OS_WIN)
-    QSet<QString> currentAliases;
-    QHash<QString, QString> staleAliases;
-    QString resolvedRoot;
-    if (!stale.isEmpty()) {
-        bool missing = false;
-        resolvedRoot = QDir::fromNativeSeparators(resolvedWindowsPath(canonicalRoot, missing));
-        if (resolvedRoot.isEmpty()) {
-            qWarning().noquote() << "[steamidra] cannot resolve file inventory root" << canonicalRoot;
-            return;
-        }
-        if (!resolvedRoot.endsWith(QLatin1Char('/')))
-            resolvedRoot += QLatin1Char('/');
+bool resolveInventoryAliases(const QDir& root, const QString& canonicalRoot, const QJsonArray& depots,
+                             StaleInventory& files, const std::function<void()>& checkCancelled,
+                             InventoryAliases& aliases)
+{
+    if (files.stale.isEmpty())
+        return true;
+    bool missing = false;
+    aliases.resolvedRoot = QDir::fromNativeSeparators(resolvedWindowsPath(canonicalRoot, missing));
+    if (aliases.resolvedRoot.isEmpty()) {
+        qWarning().noquote() << "[steamidra] cannot resolve file inventory root" << canonicalRoot;
+        return false;
+    }
+    if (!aliases.resolvedRoot.endsWith(QLatin1Char('/')))
+        aliases.resolvedRoot += QLatin1Char('/');
 
-        // Keep the original spelling for lookup even when the install uses case-sensitive directories.
-        for (const QJsonValue& value : depots) {
-            for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray()) {
-                checkCancelled();
-                const QString path = entry.toObject().value(QStringLiteral("path")).toString();
-                const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
-                if (resolved.isEmpty() && !missing) {
-                    qWarning().noquote() << "[steamidra] cannot check current path aliases" << path;
-                    return;
-                }
-                if (!resolved.isEmpty())
-                    currentAliases.insert(inventoryPathKey(resolved));
-            }
-        }
-        // Two prior spellings may refer to the same directory entry via a DOS short name.
-        for (auto it = stale.constBegin(); it != stale.constEnd(); ++it) {
+    // Keep the original spelling for lookup even when the install uses case-sensitive directories.
+    for (const QJsonValue& value : depots) {
+        for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray()) {
             checkCancelled();
-            const QString path = it.value().value(QStringLiteral("path")).toString();
-            StaleFileStamp stamp;
-            if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
-                continue;
+            const QString path = entry.toObject().value(QStringLiteral("path")).toString();
             const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
-            if (resolved.isEmpty()) {
-                if (!missing)
-                    qWarning().noquote() << "[steamidra] cannot check stale path aliases" << path;
-                continue;
+            if (resolved.isEmpty() && !missing) {
+                qWarning().noquote() << "[steamidra] cannot check current path aliases" << path;
+                return false;
             }
-            const QString alias = inventoryPathKey(resolved);
-            const auto other = staleAliases.constFind(alias);
-            if (other == staleAliases.constEnd()) {
-                staleAliases.insert(alias, it.key());
-            } else {
-                disputed.insert(it.key());
-                disputed.insert(*other);
-            }
+            if (!resolved.isEmpty())
+                aliases.current.insert(inventoryPathKey(resolved));
         }
     }
+    // Two prior spellings may refer to the same directory entry via a DOS short name.
+    for (auto it = files.stale.constBegin(); it != files.stale.constEnd(); ++it) {
+        checkCancelled();
+        const QString path = it.value().value(QStringLiteral("path")).toString();
+        StaleFileStamp stamp;
+        if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
+            continue;
+        const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
+        if (resolved.isEmpty()) {
+            if (!missing)
+                qWarning().noquote() << "[steamidra] cannot check stale path aliases" << path;
+            continue;
+        }
+        const QString alias = inventoryPathKey(resolved);
+        const auto other = aliases.stale.constFind(alias);
+        if (other == aliases.stale.constEnd()) {
+            aliases.stale.insert(alias, it.key());
+        } else {
+            files.disputed.insert(it.key());
+            files.disputed.insert(*other);
+        }
+    }
+    return true;
+}
 #endif
 
-    struct PreparedRemoval {
-        QJsonObject entry;
-        StaleFileStamp stamp;
+struct PreparedRemoval {
+    QJsonObject entry;
+    StaleFileStamp stamp;
 #if defined(Q_OS_WIN)
-        QString resolved;
+    QString resolved;
 #endif
-    };
+};
+
+bool staleHashMatches(const QDir& root, const QString& path, QFile& file,
+                      const PreparedRemoval& removal, const std::function<void()>& checkCancelled,
+                      QJsonArray& pending)
+{
+    QCryptographicHash sha1(QCryptographicHash::Sha1);
+    if (file.open(QIODevice::ReadOnly)) {
+        while (!file.atEnd()) {
+            checkCancelled();
+            const QByteArray chunk = file.read(256 * 1024);
+            if (chunk.isEmpty())
+                break;
+            sha1.addData(chunk);
+        }
+    }
+    StaleFileStamp checked;
+    if (!file.isOpen() || file.error() != QFileDevice::NoError || file.pos() != removal.stamp.size
+        || staleFileStamp(root, path, checked) != StalePathType::Regular
+        || !(checked == removal.stamp)) {
+        qWarning().noquote() << "[steamidra] cannot hash stale" << file.fileName()
+                             << file.errorString();
+        pending.append(removal.entry);
+        return false;
+    }
+    return sha1.result().toHex() == removal.entry.value(QStringLiteral("sha1")).toString().toLatin1();
+}
+
+QVector<PreparedRemoval> prepareStaleRemovals(const QDir& root, const StaleInventory& files,
+                                             [[maybe_unused]] const InventoryAliases& aliases,
+                                             const std::function<void()>& checkCancelled,
+                                             QJsonArray& pending)
+{
     QVector<PreparedRemoval> removals;
-    QJsonArray pending;
-    for (auto it = stale.constBegin(); it != stale.constEnd(); ++it) {
+    for (auto it = files.stale.constBegin(); it != files.stale.constEnd(); ++it) {
         checkCancelled();
         const QJsonObject& entry = it.value();
-        if (disputed.contains(it.key()) || entry.value(QStringLiteral("dir")).toBool())
+        if (files.disputed.contains(it.key()) || entry.value(QStringLiteral("dir")).toBool())
             continue;
         PreparedRemoval removal;
         removal.entry = entry;
@@ -1418,15 +1558,15 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
             continue;
         }
         const QString normalized = QDir::fromNativeSeparators(resolved);
-        if (!normalized.startsWith(resolvedRoot)) {
+        if (!normalized.startsWith(aliases.resolvedRoot)) {
             qWarning().noquote() << "[steamidra] refusing stale path outside install" << absolutePath;
             continue;
         }
         const QString alias = inventoryPathKey(resolved);
-        if (currentAliases.contains(alias)
-            || isProtectedInventoryPath(normalized.mid(resolvedRoot.size())))
+        if (aliases.current.contains(alias)
+            || isProtectedInventoryPath(normalized.mid(aliases.resolvedRoot.size())))
             continue;
-        if (staleAliases.value(alias) != it.key()) {
+        if (aliases.stale.value(alias) != it.key()) {
             qWarning().noquote() << "[steamidra] stale path alias changed" << absolutePath;
             pending.append(entry);
             continue;
@@ -1434,35 +1574,15 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
         removal.resolved = resolved;
 #endif
         QFile file(absolutePath);
-        QCryptographicHash sha1(QCryptographicHash::Sha1);
-        if (file.open(QIODevice::ReadOnly)) {
-            while (!file.atEnd()) {
-                checkCancelled();
-                const QByteArray chunk = file.read(256 * 1024);
-                if (chunk.isEmpty())
-                    break;
-                sha1.addData(chunk);
-            }
-        }
-        StaleFileStamp checked;
-        if (!file.isOpen() || file.error() != QFileDevice::NoError || file.pos() != size
-            || staleFileStamp(root, path, checked) != StalePathType::Regular
-            || !(checked == stamp)) {
-            qWarning().noquote() << "[steamidra] cannot hash stale" << absolutePath
-                                 << file.errorString();
-            pending.append(entry);
-            continue;
-        }
-        if (sha1.result().toHex() != entry.value(QStringLiteral("sha1")).toString().toLatin1())
-            continue;
-        removals.append(removal);
+        if (staleHashMatches(root, path, file, removal, checkCancelled, pending))
+            removals.append(removal);
     }
+    return removals;
+}
 
-    // Cancellation can win while preparing candidates, before either files or the marker change.
-    checkCancelled();
-    if (!beginCleanup())
-        throw std::runtime_error("Cancelled");
-
+void removePreparedStaleFiles(const QDir& root, const QVector<PreparedRemoval>& removals,
+                              const std::function<bool()>& rootStillSafe, QJsonArray& pending)
+{
     for (const auto& removal : removals) {
         const QString path = removal.entry.value(QStringLiteral("path")).toString();
         const QString absolutePath = root.filePath(path);
@@ -1492,9 +1612,11 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
             pending.append(removal.entry);
         }
     }
+}
 
-    removeOtherOsLeftovers(root, otherOsFiles, depots, rootStillSafe, checkCancelled);
-
+void writeReconciledInventory(const QString& markerPath, QJsonObject& inventory, QJsonArray& depots,
+                              const QJsonArray& pending, const std::function<bool()>& rootStillSafe)
+{
     // Leave out the files this plugin rewrites after the download (steam_appid.txt, the
     // Online Fix / SteamFix files). Cleanup never touches them anyway, and Sprout checks
     // the size of every listed file: a rewritten steam_appid.txt ("480\n", 4 bytes
@@ -1521,6 +1643,55 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
         qWarning().noquote() << "[steamidra] cannot write file inventory" << markerPath
                              << marker.errorString();
 }
+
+} // namespace
+
+void reconcileInventory(const QString& installPath, QJsonObject inventory,
+                        const std::function<void()>& checkCancelled,
+                        const std::function<bool()>& beginCleanup)
+{
+    const QJsonArray otherOsFiles = inventory.take(QStringLiteral("otherOsFiles")).toArray();
+    const QFileInfo install(QDir::cleanPath(installPath));
+    const QString canonicalRoot = install.canonicalFilePath();
+    if (!install.isDir() || canonicalRoot.isEmpty() || isLinkOrReparsePoint(install)) {
+        qWarning().noquote() << "[steamidra] unsafe file inventory root" << installPath;
+        return;
+    }
+    const auto rootStillSafe = [&]() {
+        const QFileInfo current(install.absoluteFilePath());
+        return !isLinkOrReparsePoint(current) && current.canonicalFilePath() == canonicalRoot;
+    };
+    const QDir root(canonicalRoot);
+    const QString markerPath = root.filePath(QStringLiteral(".arachnel-steamidra-files"));
+    QJsonArray oldDepots;
+    QJsonArray oldPending;
+    if (!readPreviousInventory(markerPath, inventory.value(QStringLiteral("appId")).toString(),
+                               oldDepots, oldPending))
+        return;
+
+    QJsonArray depots =
+        mergeInventoryDepots(inventory.value(QStringLiteral("depots")).toArray(), oldDepots);
+    const auto currentPaths = currentInventoryPaths(depots, checkCancelled);
+    auto files = collectStaleInventory(oldDepots, oldPending, currentPaths, checkCancelled);
+    InventoryAliases aliases;
+#if defined(Q_OS_WIN)
+    if (!resolveInventoryAliases(root, canonicalRoot, depots, files, checkCancelled, aliases))
+        return;
+#endif
+    QJsonArray pending;
+    const auto removals = prepareStaleRemovals(root, files, aliases, checkCancelled, pending);
+
+    // Cancellation can win while preparing candidates, before either files or the marker change.
+    checkCancelled();
+    if (!beginCleanup())
+        throw std::runtime_error("Cancelled");
+
+    removePreparedStaleFiles(root, removals, rootStillSafe, pending);
+    removeOtherOsLeftovers(root, otherOsFiles, depots, rootStillSafe, checkCancelled);
+    writeReconciledInventory(markerPath, inventory, depots, pending, rootStillSafe);
+}
+
+namespace {
 
 QString sanitizeInstallDir(const QString& title, const QString& appid)
 {

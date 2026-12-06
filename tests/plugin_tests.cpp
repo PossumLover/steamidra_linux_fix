@@ -1,0 +1,628 @@
+#include "install_pipeline_internal.h"
+#include "steam_launch_internal.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include <stdexcept>
+
+using namespace steamidra;
+using namespace Qt::StringLiterals;
+
+namespace {
+
+const auto markerName = u".arachnel-steamidra-files"_s;
+
+bool writeFile(const QDir& root, const QString& name, const QByteArray& bytes = "abc")
+{
+    const QString path = root.filePath(name);
+    QFile file(path);
+    return QDir().mkpath(QFileInfo(path).absolutePath()) && file.open(QIODevice::WriteOnly)
+           && file.write(bytes) == bytes.size() && file.flush();
+}
+
+QByteArray readFile(const QDir& root, const QString& name)
+{
+    QFile file(root.filePath(name));
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+QJsonObject fileEntry(const QString& path, const QByteArray& bytes = "abc")
+{
+    return {{u"path"_s, path}, {u"dir"_s, false}, {u"size"_s, bytes.size()},
+            {u"sha1"_s, QString::fromLatin1(QCryptographicHash::hash(
+                            bytes, QCryptographicHash::Sha1).toHex())}};
+}
+
+QJsonObject dirEntry(const QString& path)
+{
+    return {{u"path"_s, path}, {u"dir"_s, true}};
+}
+
+QJsonObject depot(const QString& id, const QJsonArray& files)
+{
+    return {{u"depotId"_s, id}, {u"manifestId"_s, u"42"_s}, {u"files"_s, files}};
+}
+
+QJsonObject inventory(const QJsonArray& depots)
+{
+    return {{u"version"_s, 1}, {u"appId"_s, u"100"_s}, {u"os"_s, u"windows"_s},
+            {u"depots"_s, depots}};
+}
+
+QByteArray steamInfo(const QJsonObject& app)
+{
+    return QJsonDocument(QJsonObject{{u"data"_s, QJsonObject{{u"100"_s, app}}}}).toJson();
+}
+
+QJsonObject launchEntry(const QString& exe, const QString& type = {}, const QString& os = {})
+{
+    return {{u"executable"_s, exe}, {u"type"_s, type},
+            {u"config"_s, QJsonObject{{u"oslist"_s, os}}}};
+}
+
+} // namespace
+
+class PluginTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    void otherOsCleanup();
+    void otherOsStopsBeforeNextRemoval();
+    void reconcileWritesAndMergesInventory();
+    void reconcileRetriesChangedFile();
+    void reconcileRejectsUnsafeInputs_data();
+    void reconcileRejectsUnsafeInputs();
+    void reconcileCancellation();
+    void filterDepots_data();
+    void filterDepots();
+    void filterDepotsManifestFallback();
+    void collectLaunchMetadata();
+    void collectLaunchHeuristic();
+    void depotkitRequestAndProgress();
+    void depotkitOsFallbackAndInvalidId();
+    void depotkitStopsBeforeDownload();
+    void depotkitDownloadResult_data();
+    void depotkitDownloadResult();
+};
+
+void PluginTests::otherOsCleanup()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir parent(temp.path());
+    QVERIFY(parent.mkdir(u"install"_s));
+    QVERIFY(writeFile(parent, u"outside"_s));
+    const QDir root(parent.filePath(u"install"_s));
+    const QStringList kept{u"shared.dat"_s, u"Saved/save.dat"_s, u"custom.dat"_s,
+                           u"duplicate.dat"_s, u"steam_appid.txt"_s, u"nonempty/custom"_s};
+    for (const QString& path : kept)
+        QVERIFY(writeFile(root, path));
+    QVERIFY(writeFile(root, u"other.dat"_s, "xyz"));
+    QVERIFY(writeFile(root, u"Old.app/Contents/bin/old-build"_s));
+    QVERIFY(writeFile(root, u"Old.app/Contents/steam_appid.txt"_s));
+    QVERIFY(writeFile(root, u"Keep.app/Saved/steam_appid.txt"_s));
+    QVERIFY(root.mkpath(u"empty/child"_s));
+    const QJsonArray files{
+        fileEntry(u"other.dat"_s), fileEntry(u"shared.dat"_s), fileEntry(u"Saved/save.dat"_s),
+        fileEntry(u"custom.dat"_s, "other size"),
+        // ODD: The first case-folded entry wins even if its size is wrong.
+        fileEntry(u"duplicate.dat"_s, "wrong size"), fileEntry(u"duplicate.dat"_s),
+        fileEntry(u"steam_appid.txt"_s), fileEntry(u"../outside"_s), fileEntry(u"missing"_s),
+        fileEntry(u"nonempty"_s), dirEntry(u"Old.app"_s), dirEntry(u"Keep.app"_s),
+        dirEntry(u"empty"_s), dirEntry(u"empty/child"_s)};
+    const QJsonArray depots{depot(u"101"_s, {fileEntry(u"SHARED.dat"_s)})};
+    removeOtherOsLeftovers(root, files, depots, [] { return true; }, [] {});
+    for (const QString& path : kept)
+        QVERIFY2(root.exists(path), qPrintable(path));
+    // ODD: A same-size replacement is removed even if its bytes differ from the manifest.
+    QVERIFY(!root.exists(u"other.dat"_s));
+    QVERIFY(!root.exists(u"Old.app"_s));
+    // ODD: The bundle's app ID exception treats Saved as unprotected when it
+    // is the final parent component, even though ordinary files below it stay.
+    QVERIFY(!root.exists(u"Keep.app"_s));
+    QVERIFY(!root.exists(u"empty"_s));
+    QVERIFY(parent.exists(u"outside"_s));
+}
+
+void PluginTests::otherOsStopsBeforeNextRemoval()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(writeFile(root, u"first"_s));
+    QVERIFY(writeFile(root, u"second"_s));
+    int checks = 0;
+    int safetyChecks = 0;
+    const auto safe = [&] { return ++safetyChecks == 1; };
+    const auto cancel = [&] { ++checks; };
+    removeOtherOsLeftovers(root, {}, {}, safe, cancel);
+    QCOMPARE(checks, 0);
+    QCOMPARE(safetyChecks, 0);
+    removeOtherOsLeftovers(root, {fileEntry(u"first"_s), fileEntry(u"second"_s)}, {}, safe, cancel);
+    QCOMPARE(checks, 2);
+    QCOMPARE(safetyChecks, 2);
+    QVERIFY(!root.exists(u"first"_s));
+    QVERIFY(root.exists(u"second"_s));
+    QVERIFY_EXCEPTION_THROWN(
+        removeOtherOsLeftovers(root, {fileEntry(u"second"_s)}, {}, [] { return true; },
+                               [] { throw std::runtime_error("Cancelled"); }),
+        std::runtime_error);
+    QVERIFY(root.exists(u"second"_s));
+}
+
+void PluginTests::reconcileWritesAndMergesInventory()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    const QStringList kept{u"shared"_s, u"dlc"_s, u"steam_appid.txt"_s, u"modified"_s,
+                           u"resized"_s, u"disputed"_s};
+    for (const QString& path : kept)
+        QVERIFY(writeFile(root, path));
+    QVERIFY(writeFile(root, u"stale"_s));
+    QVERIFY(writeFile(root, u"retry"_s));
+    QVERIFY(writeFile(root, u"foreign"_s));
+    QVERIFY(root.mkpath(u"old-dir"_s));
+    const auto dlc = depot(u"102"_s, {fileEntry(u"dlc"_s), fileEntry(u"shared"_s)});
+    const auto drop = depot(u"101"_s, {fileEntry(u"stale"_s), fileEntry(u"shared"_s),
+                                     fileEntry(u"steam_appid.txt"_s), fileEntry(u"modified"_s, "xyz"),
+                                     fileEntry(u"resized"_s, "longer"), fileEntry(u"missing"_s),
+                                     fileEntry(u"disputed"_s), fileEntry(u"disputed"_s, "xyz"),
+                                     dirEntry(u"old-dir"_s)});
+    auto old = inventory({drop, dlc});
+    old.insert(u"pending"_s, QJsonArray{fileEntry(u"retry"_s)});
+    QVERIFY(writeFile(root, markerName, QJsonDocument(old).toJson()));
+    auto next = inventory({depot(u"101"_s, {fileEntry(u"steam_appid.txt"_s)})});
+    next.insert(u"otherOsFiles"_s, QJsonArray{fileEntry(u"foreign"_s)});
+    bool sawUnchangedFiles = false;
+    reconcileInventory(root.path(), next, [] {}, [&] {
+        sawUnchangedFiles = root.exists(u"stale"_s) && root.exists(u"foreign"_s)
+                            && readFile(root, markerName) == QJsonDocument(old).toJson();
+        return true;
+    });
+    QVERIFY(sawUnchangedFiles);
+    for (const QString& path : kept)
+        QVERIFY2(root.exists(path), qPrintable(path));
+    // ODD: An empty stale directory is left behind; other-OS directories are pruned.
+    QVERIFY(root.exists(u"old-dir"_s));
+    QVERIFY(!root.exists(u"stale"_s));
+    QVERIFY(!root.exists(u"retry"_s));
+    QVERIFY(!root.exists(u"foreign"_s));
+    QCOMPARE(QJsonDocument::fromJson(readFile(root, markerName)).object(),
+             inventory({depot(u"101"_s, {}), dlc}));
+}
+
+void PluginTests::reconcileRetriesChangedFile()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    const auto entry = fileEntry(u"stale"_s);
+    const auto next = inventory({depot(u"101"_s, {})});
+    reconcileInventory(root.path(), inventory({depot(u"101"_s, {entry})}), [] {},
+                       [] { return true; });
+    QVERIFY(writeFile(root, u"stale"_s));
+    bool replaced = false;
+    reconcileInventory(root.path(), next, [] {}, [&] {
+        replaced = writeFile(root, u"stale"_s, "changed after hashing");
+        return true;
+    });
+    QVERIFY(replaced);
+    QCOMPARE(readFile(root, u"stale"_s), QByteArray("changed after hashing"));
+    auto pending = next;
+    pending.insert(u"pending"_s, QJsonArray{entry});
+    QCOMPARE(QJsonDocument::fromJson(readFile(root, markerName)).object(), pending);
+    QVERIFY(writeFile(root, u"stale"_s));
+    reconcileInventory(root.path(), next, [] {}, [] { return true; });
+    QVERIFY(!root.exists(u"stale"_s));
+    QCOMPARE(QJsonDocument::fromJson(readFile(root, markerName)).object(), next);
+}
+
+void PluginTests::reconcileRejectsUnsafeInputs_data()
+{
+    QTest::addColumn<QString>("input");
+    QTest::newRow("missing-root") << u"root"_s;
+    QTest::newRow("marker-directory") << u"directory"_s;
+    QTest::newRow("invalid-json") << u"json"_s;
+    QTest::newRow("unsafe-prior-path") << u"path"_s;
+    QTest::newRow("foreign-app") << u"app"_s;
+}
+
+void PluginTests::reconcileRejectsUnsafeInputs()
+{
+    QFETCH(QString, input);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(writeFile(root, u"stale"_s));
+    QByteArray markerBytes;
+    if (input == u"directory"_s) {
+        QVERIFY(root.mkdir(markerName));
+    } else if (input != u"root"_s) {
+        auto old = inventory({depot(u"101"_s, {
+            fileEntry(input == u"path"_s ? u"../stale"_s : u"stale"_s)})});
+        if (input == u"app"_s)
+            old.insert(u"appId"_s, u"999"_s);
+        markerBytes = input == u"json"_s ? QByteArray("{bad json") : QJsonDocument(old).toJson();
+        QVERIFY(writeFile(root, markerName, markerBytes));
+    }
+    const QString path = input == u"root"_s ? root.filePath(u"missing"_s) : root.path();
+    bool began = false;
+    reconcileInventory(path, inventory({}), [] {}, [&] { began = true; return true; });
+    QVERIFY(!began);
+    QVERIFY(root.exists(u"stale"_s));
+    if (input == u"root"_s)
+        QVERIFY(!root.exists(u"missing"_s));
+    else if (input == u"directory"_s)
+        QVERIFY(QFileInfo(root.filePath(markerName)).isDir());
+    else
+        QCOMPARE(readFile(root, markerName), markerBytes);
+}
+
+void PluginTests::reconcileCancellation()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    const auto old = QJsonDocument(inventory({depot(u"101"_s, {fileEntry(u"stale"_s)})})).toJson();
+    QVERIFY(writeFile(root, markerName, old));
+    QVERIFY(writeFile(root, u"stale"_s));
+    const auto next = inventory({depot(u"101"_s, {})});
+    bool began = false;
+    QVERIFY_EXCEPTION_THROWN(reconcileInventory(root.path(), next,
+                                               [] { throw std::runtime_error("Cancelled"); },
+                                               [&] { began = true; return true; }),
+                             std::runtime_error);
+    QVERIFY(!began);
+    QVERIFY_EXCEPTION_THROWN(reconcileInventory(root.path(), next, [] {}, [] { return false; }),
+                             std::runtime_error);
+    QCOMPARE(readFile(root, markerName), old);
+    QVERIFY(root.exists(u"stale"_s));
+}
+
+void PluginTests::filterDepots_data()
+{
+    QTest::addColumn<bool>("all");
+    QTest::addColumn<bool>("metadata");
+    QTest::addColumn<QStringList>("selected");
+    QTest::addColumn<QStringList>("kept");
+    QTest::newRow("empty-selection") << false << true << QStringList{}
+        << QStringList{u"101"_s, u"199"_s, u"extra"_s};
+    QTest::newRow("selected-mapped-and-unmapped") << false << true
+        << QStringList{u"700"_s, u"301"_s}
+        << QStringList{u"101"_s, u"102"_s, u"199"_s, u"300"_s, u"301"_s};
+    // ODD: Include-all removes the unlock key but leaves its manifest entry.
+    QTest::newRow("all") << true << true << QStringList{}
+        << QStringList{u"101"_s, u"102"_s, u"199"_s, u"200"_s, u"300"_s, u"301"_s, u"extra"_s};
+    // ODD: Without metadata, a nonnumeric ID survives with no selection.
+    QTest::newRow("metadata-unavailable") << false << false << QStringList{}
+        << QStringList{u"101"_s, u"102"_s, u"199"_s, u"extra"_s};
+}
+
+void PluginTests::filterDepots()
+{
+    QFETCH(bool, all);
+    QFETCH(bool, metadata);
+    QFETCH(QStringList, selected);
+    QFETCH(QStringList, kept);
+    LuaParsed parsed;
+    for (const QString& id : {u"100"_s, u"101"_s, u"102"_s, u"199"_s, u"200"_s,
+                              u"300"_s, u"301"_s, u"extra"_s}) {
+        parsed.depots.insert(id, u"key"_s);
+        parsed.manifests.insert(id, u"manifest"_s);
+    }
+    const QJsonObject depots{
+        {u"101"_s, QJsonObject{{u"dlcappid"_s, 0}}},
+        {u"102"_s, QJsonObject{{u"dlcappid"_s, 700}}},
+        {u"300"_s, QJsonObject{{u"dlcappid"_s, u" 700 "_s},
+                               {u"config"_s, QJsonObject{{u"oslist"_s, u" Linux, Windows "_s}}}}},
+        {u"301"_s, u"not an object"_s},
+        {u"extra"_s, QJsonObject{{u"dlcappid"_s, 800}}}};
+    QString url;
+    filterPrimaryDepots(u"100"_s, parsed, all, QSet<QString>(selected.begin(), selected.end()),
+                        [&](const QString& request, int, const auto&, QString*) {
+        url = request;
+        return metadata ? steamInfo({{u"depots"_s, depots}}) : QByteArray();
+    });
+    QCOMPARE(url, u"https://api.steamcmd.net/v1/info/100"_s);
+    QCOMPARE(parsed.depots.keys(), kept);
+    if (all)
+        kept.prepend(u"100"_s);
+    QCOMPARE(parsed.manifests.keys(), kept);
+    QCOMPARE(parsed.depotOsList.value(u"300"_s), metadata ? u"linux, windows"_s : QString());
+}
+
+void PluginTests::filterDepotsManifestFallback()
+{
+    LuaParsed parsed;
+    parsed.depots.insert(u"100"_s, u"unlock"_s);
+    parsed.manifests = {{u"100"_s, u"1"_s}, {u"101"_s, u"2"_s}, {u"200"_s, u"3"_s}};
+    filterPrimaryDepots(u"100"_s, parsed, false, {},
+                        [](const QString&, int, const auto&, QString*) { return QByteArray("{"); });
+    QCOMPARE(parsed.manifests.keys(), QStringList{u"101"_s});
+    QCOMPARE(parsed.depots.keys(), QStringList{u"101"_s});
+    QVERIFY(parsed.depots.value(u"101"_s).isEmpty());
+}
+
+void PluginTests::collectLaunchMetadata()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    for (const QString& path : {u"bin/Game.exe"_s, u"nested/tools/Editor.exe"_s,
+                                u"somewhere/Unique.exe"_s, u"redistributable/Unins000.exe"_s,
+                                u"a/Ambiguous.exe"_s, u"b/Ambiguous.exe"_s})
+        QVERIFY(writeFile(root, path));
+    auto first = launchEntry(u" /Game.exe "_s, u"option"_s, u"LINUX,WINDOWS"_s);
+    first.insert(u"workingdir"_s, u"\\bin"_s);
+    first.insert(u"arguments"_s, QJsonArray{u" --mode two "_s, u" "_s, 1});
+    first.insert(u"description_loc"_s, QJsonObject{{u"russian"_s, u" Russian title "_s},
+                                                   {u"english"_s, u"English title"_s}});
+    auto duplicate = first;
+    duplicate.insert(u"type"_s, u"default"_s);
+    auto editor = launchEntry(u"tools\\editor.EXE"_s, u"none"_s);
+    editor.insert(u"description_loc"_s, QJsonObject{{u"russian"_s, u" "_s},
+                                                    {u"english"_s, u" English editor "_s}});
+    auto unique = launchEntry(u"wrong/Unique.exe"_s, u"default"_s);
+    unique.insert(u"workingdir"_s, u"missing"_s);
+    unique.insert(u"description"_s, u" PLAY "_s);
+    unique.insert(u"arguments"_s, u"--name \"two words\""_s);
+    const QJsonObject launch{
+        {u"0"_s, first}, {u"1"_s, duplicate}, {u"2"_s, editor}, {u"3"_s, unique},
+        {u"4"_s, launchEntry(u"Game.exe"_s, {}, u"linux"_s)},
+        {u"5"_s, launchEntry(u"Unins000.exe"_s)}, {u"6"_s, launchEntry(u"Ambiguous.exe"_s)},
+        {u"7"_s, launchEntry(u"missing.exe"_s)}, {u"8"_s, 1},
+        {u"9"_s, launchEntry(u"wrong/Ambiguous.exe"_s)}};
+    const auto options = collectLaunchOptions(root.path(), u" 100 "_s,
+        [&](const QString&, int, const auto&, QString*) {
+            return steamInfo({{u"config"_s, QJsonObject{{u"launch"_s, launch}}}});
+        });
+    QCOMPARE(options.size(), 4);
+    QCOMPARE(options[0].id, u"0"_s);
+    QCOMPARE(options[0].path, root.filePath(u"bin/Game.exe"_s));
+    QCOMPARE(options[0].workingDirectory, root.filePath(u"bin"_s));
+    QCOMPARE(options[0].arguments, QStringList{u"--mode two"_s});
+    // ODD: Russian takes priority over English without checking the user's locale.
+    QCOMPARE(options[0].title, u"Russian title"_s);
+    // ODD: Deduplication discards a higher-scoring default before default selection.
+    QVERIFY(!options[0].isDefault);
+    QCOMPARE(options[1].path, root.filePath(u"nested/tools/Editor.exe"_s));
+    QCOMPARE(options[1].title, u"English editor"_s);
+    QVERIFY(!options[1].isDefault);
+    QCOMPARE(options[2].path, root.filePath(u"somewhere/Unique.exe"_s));
+    QCOMPARE(options[2].workingDirectory, root.filePath(u"somewhere"_s));
+    // ODD: String arguments split on whitespace even inside quotes.
+    QCOMPARE(options[2].arguments, (QStringList{u"--name"_s, u"\"two"_s, u"words\""_s}));
+    QCOMPARE(options[2].title, u"Unique (--name \"two words\")"_s);
+    QVERIFY(options[2].isDefault);
+    // ODD: A bare basename picks the first matching suffix even if several
+    // exist. A missing directory prefix instead reaches the uniqueness check.
+    QCOMPARE(options[3].id, u"6"_s);
+    QVERIFY(options[3].path == root.filePath(u"a/Ambiguous.exe"_s)
+            || options[3].path == root.filePath(u"b/Ambiguous.exe"_s));
+    QVERIFY(!options[3].isDefault);
+}
+
+void PluginTests::collectLaunchHeuristic()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    int requests = 0;
+    const auto get = [&](const QString&, int, const auto&, QString*) {
+        ++requests;
+        const QJsonObject launch{{u"0"_s, launchEntry(u"missing.exe"_s)}};
+        return steamInfo({{u"config"_s, QJsonObject{{u"launch"_s, launch}}}});
+    };
+    QVERIFY(collectLaunchOptions(root.filePath(u"missing"_s), u"100"_s, get).isEmpty());
+    QVERIFY(collectLaunchOptions(root.path(), u" "_s, get).isEmpty());
+    QCOMPARE(requests, 0);
+    QVERIFY(writeFile(root, u"Game.exe"_s));
+    const auto options = collectLaunchOptions(root.path(), u"100"_s, get);
+    QCOMPARE(requests, 1);
+    QCOMPARE(options.size(), 1);
+    QCOMPARE(options[0].id, u"default"_s);
+    QCOMPARE(options[0].title, u"Game"_s);
+    QCOMPARE(options[0].path, root.filePath(u"Game.exe"_s));
+    QCOMPARE(options[0].workingDirectory, root.path());
+    QVERIFY(options[0].isDefault);
+}
+
+void PluginTests::depotkitRequestAndProgress()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir staging(temp.path());
+    for (const QString& name : {u"101_1.manifest"_s, u"101_2.manifest"_s, u"102_1.manifest"_s,
+                                u"102_2.manifest"_s, u"103_1.manifest"_s})
+        QVERIFY(writeFile(staging, name, "not a manifest"));
+    const QString key(64, u'A');
+    LuaParsed parsed{
+        {{u"100"_s, key}, {u"101"_s, key}, {u"102"_s, key}, {u"103"_s, key}, {u"104"_s, key}},
+        {{u"101"_s, u"2"_s}, {u"102"_s, u"missing"_s}},
+        {{u"101"_s, u"windows, linux"_s}, {u"103"_s, u"windows"_s}, {u"104"_s, u"windows"_s}}};
+    QVector<arachnel::core::OwnedDownloadProgress> progress;
+    QList<uint32_t> ids;
+    QStringList paths;
+    QStringList keys;
+    QByteArray installDir;
+    uint32_t app = 0;
+    uint32_t maxDownloads = 0;
+    uint32_t cell = 1;
+    int validate = 0;
+    const auto download = [&](const depotkit_request* req, depotkit_progress_fn report, void* user,
+                              depotkit_control*) {
+        app = req->app_id;
+        installDir = req->install_dir;
+        validate = req->validate;
+        maxDownloads = req->max_downloads;
+        cell = req->cell_id;
+        for (size_t i = 0; i < req->depot_count; ++i) {
+            ids.append(req->depots[i].depot_id);
+            paths.append(QDir::fromNativeSeparators(QString::fromUtf8(req->depots[i].manifest_path)));
+            keys.append(QString::fromLatin1(req->depots[i].key_hex));
+        }
+        depotkit_progress event{};
+        event.phase = DEPOTKIT_PHASE_PLANNING;
+        event.detail = "Skipping depot 102";
+        report(&event, user);
+        event.phase = DEPOTKIT_PHASE_PAUSED;
+        event.detail = nullptr;
+        event.bytes_done = 50;
+        event.bytes_total = 100;
+        event.rate_bps = 500;
+        report(&event, user);
+        event.phase = DEPOTKIT_PHASE_DONE;
+        event.detail = "";
+        report(&event, user);
+        return DEPOTKIT_OK;
+    };
+    // A skip in planning turns even DEPOTKIT_OK into an incomplete-download error.
+    QTest::ignoreMessage(QtWarningMsg, "[steamidra] depotkit skipped a depot: download incomplete");
+    QVERIFY_EXCEPTION_THROWN(
+        runDepotkit(u"100"_s, parsed, u"  "_s + staging.filePath(u"dest"_s) + u"  "_s,
+                    staging.path(), u"LiNuX"_s, false, [&](const auto& p) { progress.append(p); },
+                    {}, nullptr, download),
+        std::runtime_error);
+    QCOMPARE(app, 100u);
+    QCOMPARE(ids, (QList<uint32_t>{101, 102}));
+    QCOMPARE(paths, (QStringList{staging.filePath(u"101_2.manifest"_s),
+                                 staging.filePath(u"102_1.manifest"_s)}));
+    QCOMPARE(keys, (QStringList{key.toLower(), key.toLower()}));
+    QCOMPARE(installDir, QDir::toNativeSeparators(staging.filePath(u"dest"_s)).toUtf8());
+    QCOMPARE(maxDownloads, 24u);
+    QCOMPARE(validate, 1);
+    QCOMPARE(cell, 0u);
+    QCOMPARE(progress.size(), 4);
+    QCOMPARE(progress[0].percent, 1);
+    QCOMPARE(progress[0].detail, u"Steam CDN · 2 depot(s)…"_s);
+    QCOMPARE(progress[1].status, u"starting"_s);
+    QCOMPARE(progress[1].percent, 0);
+    QCOMPARE(progress[2].status, u"paused"_s);
+    QCOMPARE(progress[2].detail, u"Paused"_s);
+    QCOMPARE(progress[2].percent, 50);
+    QCOMPARE(progress[2].bytesDownloaded, 50);
+    QCOMPARE(progress[2].totalBytes, 100);
+    QCOMPARE(progress[2].downloadRateBps, 0);
+    QCOMPARE(progress[3].percent, 99);
+}
+
+void PluginTests::depotkitOsFallbackAndInvalidId()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir staging(temp.path());
+    QVERIFY(writeFile(staging, u"101_1.manifest"_s, "not a manifest"));
+    QVERIFY(writeFile(staging, u"4294967296_1.manifest"_s, "not a manifest"));
+    const QString key(64, u'a');
+    const LuaParsed parsed{{{u"101"_s, key}, {u"4294967296"_s, key}}, {},
+                           {{u"101"_s, u"windows"_s}, {u"4294967296"_s, u"windows"_s}}};
+    QList<uint32_t> ids;
+    const auto download = [&](const depotkit_request* req, depotkit_progress_fn, void*,
+                              depotkit_control*) {
+        for (size_t i = 0; i < req->depot_count; ++i)
+            ids.append(req->depots[i].depot_id);
+        return DEPOTKIT_OK;
+    };
+    // ODD: When all candidates fail OS selection, the download falls back to
+    // every candidate, even ones explicitly tagged for a different OS.
+    QTest::ignoreMessage(QtWarningMsg, "[steamidra] keeping file inventory: incomplete depot download");
+    QVERIFY(runDepotkit(u"100"_s, parsed, staging.path(), staging.path(), u"osx"_s,
+                        true, {}, {}, nullptr, download).isEmpty());
+    QCOMPARE(ids, QList<uint32_t>{101});
+}
+
+void PluginTests::depotkitStopsBeforeDownload()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir staging(temp.path());
+    QVERIFY(writeFile(staging, u"101_1.manifest"_s, "not a manifest"));
+    const QString key(64, u'a');
+    int downloads = 0;
+    int progress = 0;
+    const auto download = [&](const depotkit_request*, depotkit_progress_fn, void*, depotkit_control*) {
+        ++downloads;
+        return DEPOTKIT_OK;
+    };
+    const auto run = [&](const LuaParsed& parsed, const QString& dest, bool cancelled = false) {
+        return runDepotkit(u"100"_s, parsed, dest, staging.path(), u"auto"_s, false,
+                           [&](const auto&) { ++progress; }, [&] { return cancelled; },
+                           nullptr, download);
+    };
+    QVERIFY_EXCEPTION_THROWN(run({}, staging.path()), std::runtime_error);
+    QVERIFY_EXCEPTION_THROWN(run({{}, {{u"101"_s, u"1"_s}}, {}}, staging.path()),
+                             std::runtime_error);
+    const LuaParsed complete{{{u"101"_s, key}}, {}, {}};
+    auto missing = complete;
+    missing.depots.insert(u"102"_s, key);
+    QTest::ignoreMessage(QtWarningMsg, "[steamidra] missing depot(s) for windows : 102");
+    QVERIFY_EXCEPTION_THROWN(run(missing, staging.path()), std::runtime_error);
+    QVERIFY_EXCEPTION_THROWN(run(complete, u" "_s), std::runtime_error);
+    QVERIFY_EXCEPTION_THROWN(run(complete, staging.path(), true), std::runtime_error);
+    QCOMPARE(downloads, 0);
+    QCOMPARE(progress, 0);
+}
+
+void PluginTests::depotkitDownloadResult_data()
+{
+    QTest::addColumn<int>("result");
+    QTest::addColumn<QByteArray>("detail");
+    QTest::addColumn<QString>("error");
+    QTest::newRow("unreadable-file-list") << int(DEPOTKIT_OK)
+        << QByteArray("Skipping depot 101") << QString();
+    QTest::newRow("last-reported-detail") << int(DEPOTKIT_ERR_NETWORK)
+        << QByteArray("Transfer failed") << u"depotkit failed: Transfer failed"_s;
+    QTest::newRow("error-without-progress") << int(DEPOTKIT_ERR_NETWORK) << QByteArray()
+        << u"depotkit failed: "_s + QString::fromUtf8(depotkit_strerror(DEPOTKIT_ERR_NETWORK));
+    QTest::newRow("cancelled-by-downloader") << int(DEPOTKIT_ERR_CANCELLED) << QByteArray()
+        << u"Cancelled"_s;
+}
+
+void PluginTests::depotkitDownloadResult()
+{
+    QFETCH(int, result);
+    QFETCH(QByteArray, detail);
+    QFETCH(QString, error);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir staging(temp.path());
+    QVERIFY(writeFile(staging, u"101_1.manifest"_s, "not a manifest"));
+    const LuaParsed parsed{{{u"101"_s, QString(64, u'a')}}, {}, {}};
+    const auto download = [&](const depotkit_request*, depotkit_progress_fn report, void* user,
+                              depotkit_control*) {
+        if (!detail.isEmpty()) {
+            depotkit_progress event{};
+            // The skip prefix is only special in planning.
+            event.phase = DEPOTKIT_PHASE_DOWNLOADING;
+            event.detail = detail.constData();
+            report(&event, user);
+            event.detail = "";
+            report(&event, user);
+        }
+        return static_cast<depotkit_result>(result);
+    };
+    if (result == DEPOTKIT_OK)
+        QTest::ignoreMessage(QtWarningMsg,
+                             "[steamidra] keeping file inventory: unreadable file list for depot 101");
+    QString actualError;
+    QJsonObject inventory;
+    try {
+        inventory = runDepotkit(u"100"_s, parsed, staging.path(), staging.path(), u"windows"_s,
+                                false, {}, {}, nullptr, download);
+    } catch (const std::runtime_error& e) {
+        actualError = QString::fromUtf8(e.what());
+    }
+    QCOMPARE(actualError, error);
+    QVERIFY(inventory.isEmpty());
+}
+
+QTEST_GUILESS_MAIN(PluginTests)
+#include "plugin_tests.moc"

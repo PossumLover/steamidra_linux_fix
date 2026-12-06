@@ -1,0 +1,50 @@
+name: Checks
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  complexity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check function complexity
+        run: |
+          pip install lizard==1.26.1
+          python scripts/ci/complexity_guard.py
+
+  linux-tests:
+    # Same image and packages as the release build, so the tests see what ships.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates cmake curl file g++ git ninja-build p7zip-full pkg-config \
+            python3 python3-pip python3-venv unzip zip unrar \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev patchelf libglib2.0-0
+
+      - name: Cache Qt
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci/qt
+            .ci/aqt-venv
+          key: qt-linux-${{ hashFiles('scripts/ci/launcher-toolchain.env') }}
+
+      - name: Build plugin and run its tests
+        run: bash scripts/ci/build-plugin.sh

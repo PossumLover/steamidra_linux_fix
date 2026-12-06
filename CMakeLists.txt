@@ -179,3 +179,19 @@ target_link_libraries(steamidra_embed_smoke PRIVATE arachnel_plugin_sdk Qt6::Cor
 target_compile_definitions(steamidra_embed_smoke PRIVATE
     STEAMIDRA_DEFAULT_PLUGIN_ROOT="${_PLUGIN_BUNDLE_DIR}")
 add_dependencies(steamidra_embed_smoke steamidra_plugin)
+
+find_package(Qt6 REQUIRED COMPONENTS Test)
+enable_testing()
+add_executable(plugin_tests
+    src/http_client.cpp
+    src/plugin_settings.cpp
+    src/catalog_sync.cpp
+    src/online_fix_embed.cpp
+    src/steam_launch.cpp
+    src/install_pipeline.cpp
+    tests/plugin_tests.cpp
+)
+set_target_properties(plugin_tests PROPERTIES AUTOMOC ON)
+target_include_directories(plugin_tests PRIVATE src)
+target_link_libraries(plugin_tests PRIVATE arachnel_plugin_sdk Qt6::Core Qt6::Network Qt6::Test depotkit)
+add_test(NAME plugin_tests COMMAND plugin_tests)

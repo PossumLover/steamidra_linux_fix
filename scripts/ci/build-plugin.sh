@@ -49,6 +49,9 @@ cmake -S "${ROOT}" -B "${BUILD}" -G Ninja \
   -DARACHNEL_SDK_DIR="${SDK_DIR}" \
   -DDEPOTKIT_DIR="${DEPOTKIT_DIR}"
 cmake --build "${BUILD}" --target steamidra_arach -j"$(nproc)"
+# Offline unit tests: install cleanup, inventory, DLC filtering, launch options, depotkit glue.
+cmake --build "${BUILD}" --target plugin_tests -j"$(nproc)"
+"${BUILD}/plugin_tests" -o -,txt
 bash "${ROOT}/scripts/ci/check-linux-runtime.sh" "${BUILD}/plugin-bundle/libsteamidra_plugin.so"
 
 # The host looks these up by name; a missing export silently drops back to the slow catalog_json
