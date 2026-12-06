@@ -1,7 +1,6 @@
 {
  "src/catalog_sync.cpp::steamidra::skipJsonValue( const char * p , qsizetype n , qsizetype i)": 26,
  "src/catalog_sync.cpp::steamidra::syncManifestCatalog( const PluginSettings & settings , const QString & cachePath , bool force)": 27,
- "src/online_fix_embed.cpp::steamidra::embedOnlineFix( const QString & installPath , const QString & appid , const QString & pluginRoot , const QJsonObject & settingsJson , bool force)": 41,
  "src/online_fix_embed.cpp::steamidra::peHasExportName( const QString & path , const char * exportName)": 27,
  "src/steam_launch.cpp::steamidra::collectLaunchOptions( const QString & installPath , const QString & appid , const SteamInfoGet & get)": 34
 }

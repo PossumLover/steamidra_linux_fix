@@ -289,41 +289,38 @@ struct X86OnlineFixResolved {
     bool ok = false;
 };
 
+QString x86KitFile(const QString& dir, const QString& name)
+{
+    const QString path = dir + QLatin1Char('/') + name;
+    return QFileInfo::exists(path) && peMachine(path) == kPeI386 ? path : QString();
+}
+
+bool findX86OnlineFixPair(const QString& dir, X86OnlineFixResolved& out)
+{
+    QString fix = x86KitFile(dir, QStringLiteral("OnlineFix32.dll"));
+    if (fix.isEmpty())
+        fix = x86KitFile(dir, QStringLiteral("OnlineFix.dll"));
+    if (fix.isEmpty())
+        return false;
+    QString winmm = x86KitFile(dir, QStringLiteral("winmm32.dll"));
+    if (winmm.isEmpty())
+        winmm = x86KitFile(dir, QStringLiteral("winmm.dll"));
+    if (winmm.isEmpty())
+        return false;
+
+    out.onlineFix = fix;
+    out.winmm32 = winmm;
+    out.overlay32 = x86KitFile(dir, QStringLiteral("SteamOverlay32.dll"));
+    out.stub32 = x86KitFile(dir, QStringLiteral("StubDRM32.dll"));
+    out.ok = true;
+    return true;
+}
+
 X86OnlineFixResolved resolveX86OnlineFixKit(const QString& kit)
 {
     X86OnlineFixResolved out;
-    auto accept = [&](const QString& dir) -> bool {
-        const QString of32 = dir + QStringLiteral("/OnlineFix32.dll");
-        const QString of = dir + QStringLiteral("/OnlineFix.dll");
-        QString fix;
-        if (QFileInfo::exists(of32) && peMachine(of32) == kPeI386)
-            fix = of32;
-        else if (QFileInfo::exists(of) && peMachine(of) == kPeI386)
-            fix = of;
-        else
-            return false;
-        const QString winmmNamed = dir + QStringLiteral("/winmm32.dll");
-        const QString winmmPlain = dir + QStringLiteral("/winmm.dll");
-        QString winmm;
-        if (QFileInfo::exists(winmmNamed) && peMachine(winmmNamed) == kPeI386)
-            winmm = winmmNamed;
-        else if (QFileInfo::exists(winmmPlain) && peMachine(winmmPlain) == kPeI386)
-            winmm = winmmPlain;
-        if (winmm.isEmpty())
-            return false;
-        out.onlineFix = fix;
-        out.winmm32 = winmm;
-        const QString ov = dir + QStringLiteral("/SteamOverlay32.dll");
-        if (QFileInfo::exists(ov) && peMachine(ov) == kPeI386)
-            out.overlay32 = ov;
-        const QString stub = dir + QStringLiteral("/StubDRM32.dll");
-        if (QFileInfo::exists(stub) && peMachine(stub) == kPeI386)
-            out.stub32 = stub;
-        out.ok = true;
-        return true;
-    };
-
-    if (accept(kit) || accept(kit + QStringLiteral("/x86_optional")))
+    if (findX86OnlineFixPair(kit, out)
+        || findX86OnlineFixPair(kit + QStringLiteral("/x86_optional"), out))
         return out;
 
     const QString zip = kit + QStringLiteral("/x86_optional.zip");
@@ -331,14 +328,14 @@ X86OnlineFixResolved resolveX86OnlineFixKit(const QString& kit)
         return out;
     if (!extractZipToDir(zip, out.temp.path()))
         return out;
-    if (accept(out.temp.path()))
+    if (findX86OnlineFixPair(out.temp.path(), out))
         return out;
     // Nested folder from zip without -j
     QDirIterator it(out.temp.path(), {QStringLiteral("OnlineFix.dll"), QStringLiteral("OnlineFix32.dll")},
                     QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
-        if (accept(QFileInfo(it.filePath()).absolutePath()))
+        if (findX86OnlineFixPair(QFileInfo(it.filePath()).absolutePath(), out))
             return out;
     }
     return out;
@@ -861,19 +858,6 @@ bool gameNeedsEpicFix(const QString& root)
     return false;
 }
 
-bool gameHasSteamApi(const QString& root)
-{
-    QDirIterator it(root,
-                    {QStringLiteral("steam_api64.dll"), QStringLiteral("steam_api.dll")},
-                    QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        if (!skipOverlayPath(it.filePath()))
-            return true;
-    }
-    return false;
-}
-
 bool isElectronInstall(const QString& root)
 {
     // SteamFix/winmm is for native Steamworks. Electron (greenworks/steamworks.js)
@@ -1147,13 +1131,210 @@ QString findLaunchExeForInstall(const QString& installPath)
     return best;
 }
 
+namespace {
+
+QString findEmbedLaunchExe(const QString& target, const QString& installPath)
+{
+    const QString launchExe = findLaunchExeForInstall(target.isEmpty() ? installPath : target);
+    return launchExe.isEmpty() ? findLaunchExeForInstall(installPath) : launchExe;
+}
+
+QStringList installedDlls(const QString& target, const QStringList& names)
+{
+    QStringList installed;
+    for (const QString& name : names) {
+        if (QFileInfo::exists(target + QLatin1Char('/') + name))
+            installed.append(name);
+    }
+    return installed;
+}
+
+void installEpicFix(const QString& target, const QString& epicKit)
+{
+    copyFileBestEffort(epicKit + QStringLiteral("/EpicFix64.dll"),
+                       target + QStringLiteral("/EpicFix64.dll"));
+    writeEpicFixIni(target + QStringLiteral("/EpicFix.ini"));
+}
+
+QString installX86OnlineFix(const QString& target, const X86OnlineFixResolved& kit)
+{
+    // Galaxy Burger / Unity x86 OF.me: winmm loads OnlineFix.dll (+ SteamOverlay32).
+    if (!kit.ok) {
+        return QStringLiteral(
+            "32-bit Online-Fix kit missing (x86_optional.zip with OnlineFix.dll + "
+            "winmm32 + SteamOverlay32). Kit may be quarantined.");
+    }
+    const QString fixName = QFileInfo(kit.onlineFix).fileName();
+    copyFileBestEffort(kit.onlineFix, target + QLatin1Char('/') + fixName);
+    copyFileBestEffort(kit.winmm32, target + QStringLiteral("/winmm.dll"));
+    if (!kit.overlay32.isEmpty())
+        copyFileBestEffort(kit.overlay32, target + QStringLiteral("/SteamOverlay32.dll"));
+    if (!kit.stub32.isEmpty())
+        copyFileBestEffort(kit.stub32, target + QStringLiteral("/StubDRM32.dll"));
+    plantValveOverlayAlias(target, true);
+    writeDllListTxt(target + QStringLiteral("/dlllist.txt"),
+                    installedDlls(target, {QStringLiteral("SteamOverlay32.dll"), fixName,
+                                           QStringLiteral("StubDRM32.dll")}));
+    return {};
+}
+
+QString installX64OnlineFix(const QString& target, const QString& kit,
+                            const QString& installPath, const QString& epicKit)
+{
+    if (!copyKitFileIfExists(kit, QStringLiteral("OnlineFix64.dll"), target)
+        && !copyKitFileIfExists(kit, QStringLiteral("OnlineFix.dll"), target)) {
+        return QStringLiteral("Online-Fix kit missing OnlineFix64.dll (kit missing/quarantined?)");
+    }
+    copyKitFileIfExists(kit, QStringLiteral("SteamOverlay64.dll"), target);
+    copyKitFileIfExists(kit, QStringLiteral("StubDRM64.dll"), target);
+    plantValveOverlayAlias(target, false);
+    QStringList dllList = installedDlls(target, {QStringLiteral("OnlineFix64.dll"),
+                                                QStringLiteral("OnlineFix.dll"),
+                                                QStringLiteral("SteamOverlay64.dll"),
+                                                QStringLiteral("StubDRM64.dll")});
+    if (!epicKit.isEmpty()) {
+        installEpicFix(target, epicKit);
+        if (QFileInfo::exists(target + QStringLiteral("/EpicFix64.dll")))
+            dllList.append(QStringLiteral("EpicFix64.dll"));
+        ensureEpicBesideEos(installPath, epicKit);
+    }
+    writeDllListTxt(target + QStringLiteral("/dlllist.txt"), dllList);
+    return {};
+}
+
+QString embedOnlineFixTarget(const QString& target, const QString& appid, const QString& kit,
+                             const QString& installPath, const QString& epicKit, bool want32,
+                             const X86OnlineFixResolved& x86Kit)
+{
+    const QString fakeAppId = QStringLiteral("480");
+    writeOnlineFixIni(target + QStringLiteral("/OnlineFix.ini"), appid, fakeAppId);
+    QFile::remove(target + QStringLiteral("/SteamFix.ini"));
+    stripWrongArchOverlay(target, want32);
+    ensureClassicSteamApi(target);
+
+    const QString error = want32 ? installX86OnlineFix(target, x86Kit)
+                                 : installX64OnlineFix(target, kit, installPath, epicKit);
+    if (error.isEmpty())
+        writeSteamAppIdFile(target, fakeAppId);
+    return error;
+}
+
+QString embedSteamFixTarget(const QString& target, const QString& appid, const QString& kit,
+                            const QString& installPath, const QString& epicKit,
+                            const QString& launchExe, bool want32, const X86KitResolved& x86Kit)
+{
+    // FreeTP SteamFix layout (Windows kit).
+    writeSteamFixIni(target + QStringLiteral("/SteamFix.ini"), appid, false);
+    if (!launchExe.isEmpty())
+        tryUnpackSteamStub(launchExe, kit);
+    stripWrongArchOverlay(target, want32);
+    ensureClassicSteamApi(target);
+
+    if (want32) {
+        if (!x86Kit.ok) {
+            QFile::remove(target + QStringLiteral("/winmm.dll"));
+            QFile::remove(target + QStringLiteral("/winmm.txt"));
+            return QStringLiteral(
+                "32-bit Online-Fix kit missing (x86_optional.zip / SteamFix32). "
+                "It may have been quarantined by Windows Security.");
+        }
+        copyFileBestEffort(x86Kit.steamFix32, target + QStringLiteral("/SteamFix32.dll"));
+        copyFileBestEffort(x86Kit.winmm32, target + QStringLiteral("/winmm.dll"));
+        writeWinmmTxt(target + QStringLiteral("/winmm.txt"), false, true);
+    } else {
+        copyFileBestEffort(kit + QStringLiteral("/SteamFix64.dll"),
+                           target + QStringLiteral("/SteamFix64.dll"));
+        copyFileBestEffort(kit + QStringLiteral("/winmm.dll"), target + QStringLiteral("/winmm.dll"));
+        writeWinmmTxt(target + QStringLiteral("/winmm.txt"), !epicKit.isEmpty(), false);
+    }
+    writeSteamAppIdFile(target);
+
+    if (!epicKit.isEmpty()) {
+        installEpicFix(target, epicKit);
+        ensureEpicBesideEos(installPath, epicKit);
+    }
+    ensureFreetpAckFolder(target, kit);
+    return {};
+}
+
+QJsonObject readInstallMarker(QFile& marker)
+{
+    if (!marker.exists() || !marker.open(QIODevice::ReadOnly))
+        return {};
+    const QJsonObject payload = QJsonDocument::fromJson(marker.readAll()).object();
+    marker.close();
+    return payload;
+}
+
+bool writeInstallMarker(QFile& marker, const QJsonObject& payload)
+{
+    if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+    return true;
+}
+
+void recordOnlineFixEmbed(const QString& installPath, KitFlavor flavor, const OnlineFixResult& result)
+{
+    QFile marker(installPath + QStringLiteral("/.arachnel-steamidra"));
+    QJsonObject payload = readInstallMarker(marker);
+    const QString launchExe = findLaunchExeForInstall(installPath);
+    if (!launchExe.isEmpty()) {
+        QJsonObject launch;
+        launch.insert(QStringLiteral("type"), QStringLiteral("exe"));
+        launch.insert(QStringLiteral("path"), launchExe);
+        payload.insert(QStringLiteral("launch"), launch);
+    }
+    QJsonObject of;
+    of.insert(QStringLiteral("embedded"), true);
+    of.insert(QStringLiteral("epic"), result.epic);
+    of.insert(QStringLiteral("flavor"),
+              flavor == KitFlavor::OnlineFix ? QStringLiteral("onlinefix-me")
+                                             : QStringLiteral("steamfix"));
+    of.insert(QStringLiteral("targets"), QJsonArray::fromStringList(result.targets));
+    payload.insert(QStringLiteral("onlineFix"), of);
+    writeInstallMarker(marker, payload);
+}
+
+bool hasSteamFixDll(const QString& target)
+{
+    return QFileInfo::exists(target + QStringLiteral("/SteamFix64.dll"))
+           || QFileInfo::exists(target + QStringLiteral("/SteamFix32.dll"));
+}
+
+bool syncTargetDlcUnlocks(const QString& target, const QString& appid, bool unlockAll)
+{
+    const QString onlineIni = target + QStringLiteral("/OnlineFix.ini");
+    const QString steamIni = target + QStringLiteral("/SteamFix.ini");
+    if (QFileInfo::exists(onlineIni) && !hasSteamFixDll(target)) {
+        QFile::remove(steamIni);
+        writeOnlineFixIni(onlineIni, appid, QStringLiteral("480"), unlockAll);
+        return true;
+    }
+    if (!QFileInfo::exists(steamIni) && !hasSteamFixDll(target)
+        && !QFileInfo::exists(target + QStringLiteral("/winmm.dll")))
+        return false;
+
+    bool workshop = true;
+    bool overlay = true;
+    QFile existing(steamIni);
+    if (existing.open(QIODevice::ReadOnly)) {
+        const QByteArray body = existing.readAll();
+        workshop = body.contains("Workshop=true") || !body.contains("Workshop=false");
+        overlay = body.contains("Overlay=true");
+        existing.close();
+    }
+    writeSteamFixIni(steamIni, appid, workshop, overlay, unlockAll);
+    return true;
+}
+
+} // namespace
+
 OnlineFixResult embedOnlineFix(const QString& installPath, const QString& appid,
                                const QString& pluginRoot, const QJsonObject& settingsJson, bool force)
 {
     OnlineFixResult r;
-    const bool autoEmbed = settingsJson.contains(QStringLiteral("autoEmbedOnlineFix"))
-                               ? settingsJson.value(QStringLiteral("autoEmbedOnlineFix")).toBool(true)
-                               : true;
+    const bool autoEmbed = settingsJson.value(QStringLiteral("autoEmbedOnlineFix")).toBool(true);
     if (!autoEmbed && !force) {
         r.skipped = true;
         r.reason = QStringLiteral("disabled");
@@ -1175,11 +1356,7 @@ OnlineFixResult embedOnlineFix(const QString& installPath, const QString& appid,
         return r;
     }
 
-    // Always embed when steam_api present or force — store tags often miss depot installs.
-    bool needs = force || gameHasSteamApi(installPath);
-    if (!needs)
-        needs = true; // depot installs without license still need FakeAppId overlay
-
+    // Depot installs without steam_api still need the FakeAppId overlay.
     const QStringList targets = findOverlayTargets(installPath);
     if (targets.isEmpty()) {
         r.ok = false;
@@ -1202,153 +1379,30 @@ OnlineFixResult embedOnlineFix(const QString& installPath, const QString& appid,
     X86OnlineFixResolved x86OnlineKit;
     if (flavor == KitFlavor::SteamFix)
         x86SteamKit = resolveX86SteamFixKit(kit);
-    else if (flavor == KitFlavor::OnlineFix)
+    else
         x86OnlineKit = resolveX86OnlineFixKit(kit);
 
     for (const QString& target : targets) {
-        QString launchExe = findLaunchExeForInstall(target.isEmpty() ? installPath : target);
-        if (launchExe.isEmpty())
-            launchExe = findLaunchExeForInstall(installPath);
-        const quint16 machine = peMachine(launchExe);
-        const bool want32 = machine == kPeI386;
-        const bool useEpic = needEpic && !want32 && !epicKit.isEmpty();
-
-        if (flavor == KitFlavor::OnlineFix) {
-            const QString fakeAppId = QStringLiteral("480");
-            writeOnlineFixIni(target + QStringLiteral("/OnlineFix.ini"), appid, fakeAppId);
-            QFile::remove(target + QStringLiteral("/SteamFix.ini"));
-
-            stripWrongArchOverlay(target, want32);
-            ensureClassicSteamApi(target);
-
-            QStringList dllList;
-            if (want32) {
-                // Galaxy Burger / Unity x86 OF.me: winmm loads OnlineFix.dll (+ SteamOverlay32).
-                if (!x86OnlineKit.ok) {
-                    r.ok = false;
-                    r.error = QStringLiteral(
-                        "32-bit Online-Fix kit missing (x86_optional.zip with OnlineFix.dll + "
-                        "winmm32 + SteamOverlay32). Kit may be quarantined.");
-                    return r;
-                }
-                const QString fixName = QFileInfo(x86OnlineKit.onlineFix).fileName();
-                copyFileBestEffort(x86OnlineKit.onlineFix, target + QLatin1Char('/') + fixName);
-                copyFileBestEffort(x86OnlineKit.winmm32, target + QStringLiteral("/winmm.dll"));
-                if (!x86OnlineKit.overlay32.isEmpty())
-                    copyFileBestEffort(x86OnlineKit.overlay32,
-                                       target + QStringLiteral("/SteamOverlay32.dll"));
-                if (!x86OnlineKit.stub32.isEmpty())
-                    copyFileBestEffort(x86OnlineKit.stub32,
-                                       target + QStringLiteral("/StubDRM32.dll"));
-                plantValveOverlayAlias(target, true);
-                for (const QString& n : {QStringLiteral("SteamOverlay32.dll"), fixName,
-                                         QStringLiteral("StubDRM32.dll")}) {
-                    if (QFileInfo::exists(target + QLatin1Char('/') + n))
-                        dllList.append(n);
-                }
-                writeDllListTxt(target + QStringLiteral("/dlllist.txt"), dllList);
-            } else {
-                if (!copyKitFileIfExists(kit, QStringLiteral("OnlineFix64.dll"), target)
-                    && !copyKitFileIfExists(kit, QStringLiteral("OnlineFix.dll"), target)) {
-                    r.ok = false;
-                    r.error = QStringLiteral(
-                        "Online-Fix kit missing OnlineFix64.dll (kit missing/quarantined?)");
-                    return r;
-                }
-                copyKitFileIfExists(kit, QStringLiteral("SteamOverlay64.dll"), target);
-                copyKitFileIfExists(kit, QStringLiteral("StubDRM64.dll"), target);
-                plantValveOverlayAlias(target, false);
-                for (const QString& n : {QStringLiteral("OnlineFix64.dll"),
-                                         QStringLiteral("OnlineFix.dll"),
-                                         QStringLiteral("SteamOverlay64.dll"),
-                                         QStringLiteral("StubDRM64.dll")}) {
-                    if (QFileInfo::exists(target + QLatin1Char('/') + n))
-                        dllList.append(n);
-                }
-                if (useEpic) {
-                    copyFileBestEffort(epicKit + QStringLiteral("/EpicFix64.dll"),
-                                       target + QStringLiteral("/EpicFix64.dll"));
-                    writeEpicFixIni(target + QStringLiteral("/EpicFix.ini"));
-                    if (QFileInfo::exists(target + QStringLiteral("/EpicFix64.dll")))
-                        dllList.append(QStringLiteral("EpicFix64.dll"));
-                    ensureEpicBesideEos(installPath, epicKit);
-                    usedEpic = true;
-                }
-                writeDllListTxt(target + QStringLiteral("/dlllist.txt"), dllList);
-            }
-
-            writeSteamAppIdFile(target, fakeAppId);
-            r.targets.append(target);
-            continue;
+        const QString launchExe = findEmbedLaunchExe(target, installPath);
+        const bool want32 = peMachine(launchExe) == kPeI386;
+        const QString targetEpicKit = needEpic && !want32 ? epicKit : QString();
+        const QString error = flavor == KitFlavor::OnlineFix
+            ? embedOnlineFixTarget(target, appid, kit, installPath, targetEpicKit, want32,
+                                   x86OnlineKit)
+            : embedSteamFixTarget(target, appid, kit, installPath, targetEpicKit, launchExe, want32,
+                                  x86SteamKit);
+        if (!error.isEmpty()) {
+            r.ok = false;
+            r.error = error;
+            return r;
         }
-
-        // FreeTP SteamFix layout (Windows kit).
-        writeSteamFixIni(target + QStringLiteral("/SteamFix.ini"), appid, false);
-        if (!launchExe.isEmpty())
-            tryUnpackSteamStub(launchExe, kit);
-
-        stripWrongArchOverlay(target, want32);
-        ensureClassicSteamApi(target);
-
-        if (want32) {
-            if (x86SteamKit.ok) {
-                copyFileBestEffort(x86SteamKit.steamFix32, target + QStringLiteral("/SteamFix32.dll"));
-                copyFileBestEffort(x86SteamKit.winmm32, target + QStringLiteral("/winmm.dll"));
-                writeWinmmTxt(target + QStringLiteral("/winmm.txt"), false, true);
-            } else {
-                QFile::remove(target + QStringLiteral("/winmm.dll"));
-                QFile::remove(target + QStringLiteral("/winmm.txt"));
-                r.ok = false;
-                r.error = QStringLiteral(
-                    "32-bit Online-Fix kit missing (x86_optional.zip / SteamFix32). "
-                    "It may have been quarantined by Windows Security.");
-                return r;
-            }
-        } else {
-            copyFileBestEffort(kit + QStringLiteral("/SteamFix64.dll"),
-                               target + QStringLiteral("/SteamFix64.dll"));
-            copyFileBestEffort(kit + QStringLiteral("/winmm.dll"), target + QStringLiteral("/winmm.dll"));
-            writeWinmmTxt(target + QStringLiteral("/winmm.txt"), useEpic, false);
-        }
-        writeSteamAppIdFile(target);
-
-        if (useEpic) {
-            copyFileBestEffort(epicKit + QStringLiteral("/EpicFix64.dll"),
-                               target + QStringLiteral("/EpicFix64.dll"));
-            writeEpicFixIni(target + QStringLiteral("/EpicFix.ini"));
-            ensureEpicBesideEos(installPath, epicKit);
-            usedEpic = true;
-        }
-        ensureFreetpAckFolder(target, kit);
+        usedEpic |= !targetEpicKit.isEmpty();
         r.targets.append(target);
     }
 
     r.embedded = !r.targets.isEmpty();
     r.epic = usedEpic;
-    const QString markerPath = installPath + QStringLiteral("/.arachnel-steamidra");
-    QJsonObject payload;
-    QFile marker(markerPath);
-    if (marker.exists() && marker.open(QIODevice::ReadOnly)) {
-        payload = QJsonDocument::fromJson(marker.readAll()).object();
-        marker.close();
-    }
-    const QString launchExe = findLaunchExeForInstall(installPath);
-    if (!launchExe.isEmpty()) {
-        QJsonObject launch;
-        launch.insert(QStringLiteral("type"), QStringLiteral("exe"));
-        launch.insert(QStringLiteral("path"), launchExe);
-        payload.insert(QStringLiteral("launch"), launch);
-    }
-    QJsonObject of;
-    of.insert(QStringLiteral("embedded"), true);
-    of.insert(QStringLiteral("epic"), usedEpic);
-    of.insert(QStringLiteral("flavor"),
-              flavor == KitFlavor::OnlineFix ? QStringLiteral("onlinefix-me")
-                                             : QStringLiteral("steamfix"));
-    of.insert(QStringLiteral("targets"), QJsonArray::fromStringList(r.targets));
-    payload.insert(QStringLiteral("onlineFix"), of);
-    if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+    recordOnlineFixEmbed(installPath, flavor, r);
     return r;
 }
 
@@ -1414,42 +1468,11 @@ bool applyDlcUnlocks(const QString& installPath, const QString& appid,
     QStringList targets = findOverlayTargets(installPath);
     if (targets.isEmpty())
         targets.append(installPath);
-    for (const QString& target : targets) {
-        if (QFileInfo::exists(target + QStringLiteral("/OnlineFix.ini"))
-            && !QFileInfo::exists(target + QStringLiteral("/SteamFix64.dll"))
-            && !QFileInfo::exists(target + QStringLiteral("/SteamFix32.dll"))) {
-            QFile::remove(target + QStringLiteral("/SteamFix.ini"));
-            writeOnlineFixIni(target + QStringLiteral("/OnlineFix.ini"), appid,
-                              QStringLiteral("480"), unlockAll);
-            wrote = true;
-            continue;
-        }
-        const QString ini = target + QStringLiteral("/SteamFix.ini");
-        if (!QFileInfo::exists(ini)
-            && !QFileInfo::exists(target + QStringLiteral("/SteamFix64.dll"))
-            && !QFileInfo::exists(target + QStringLiteral("/SteamFix32.dll"))
-            && !QFileInfo::exists(target + QStringLiteral("/winmm.dll")))
-            continue;
-        bool workshop = true;
-        bool overlay = true;
-        QFile existing(ini);
-        if (existing.open(QIODevice::ReadOnly)) {
-            const QByteArray body = existing.readAll();
-            workshop = body.contains("Workshop=true") || !body.contains("Workshop=false");
-            overlay = body.contains("Overlay=true");
-            existing.close();
-        }
-        writeSteamFixIni(ini, appid, workshop, overlay, unlockAll);
-        wrote = true;
-    }
+    for (const QString& target : targets)
+        wrote |= syncTargetDlcUnlocks(target, appid, unlockAll);
 
-    const QString markerPath = installPath + QStringLiteral("/.arachnel-steamidra");
-    QJsonObject payload;
-    QFile marker(markerPath);
-    if (marker.exists() && marker.open(QIODevice::ReadOnly)) {
-        payload = QJsonDocument::fromJson(marker.readAll()).object();
-        marker.close();
-    }
+    QFile marker(installPath + QStringLiteral("/.arachnel-steamidra"));
+    QJsonObject payload = readInstallMarker(marker);
     payload.insert(QStringLiteral("appid"), appid);
     QJsonArray selected;
     for (const QString& id : enabledDlcAppIds) {
@@ -1457,11 +1480,7 @@ bool applyDlcUnlocks(const QString& installPath, const QString& appid,
             selected.append(id);
     }
     payload.insert(QStringLiteral("selectedDlc"), selected);
-    if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
-        wrote = true;
-    }
-    return wrote;
+    return writeInstallMarker(marker, payload) || wrote;
 }
 
 } // namespace steamidra
