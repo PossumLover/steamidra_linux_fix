@@ -61,8 +61,12 @@ QString resolveUnderInstall(const QString& installPath, const QString& relative)
         if (foundRel != wantTail && !foundRel.endsWith(QLatin1Char('/') + wantTail))
             continue;
         const auto depth = foundRel.count(QLatin1Char('/'));
-        if (best.isEmpty() || depth < bestRel.count(QLatin1Char('/'))
-            || (depth == bestRel.count(QLatin1Char('/')) && foundRel < bestRel)) {
+        const auto bestDepth = bestRel.count(QLatin1Char('/'));
+        // Case-only differences (A/ and a/ on a case-sensitive disk) fall back to the
+        // exact spelling, so the order never depends on the scan.
+        if (best.isEmpty() || depth < bestDepth
+            || (depth == bestDepth
+                && (foundRel < bestRel || (foundRel == bestRel && abs < best)))) {
             best = abs;
             bestRel = foundRel;
         }

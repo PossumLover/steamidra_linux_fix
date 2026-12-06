@@ -1195,6 +1195,7 @@ struct OtherOsLeftovers {
     QSet<QString> seen;
     // A listed file is removed only at a size another OS's depot gives it (two such
     // depots can ship one path at different sizes): a file of the user's own stays.
+    // Keyed by the exact spelling: a case-sensitive file system can hold both.
     QHash<QString, QSet<qint64>> listedSizes;
     // A bundle's own steam_appid.txt, allowed under a protected name (see below).
     QSet<QString> bundleAppIdFiles;
@@ -1226,7 +1227,7 @@ void collectListedLeftovers(const QJsonArray& otherOsFiles, OtherOsLeftovers& le
         const QString path = entry.value(QStringLiteral("path")).toString();
         const bool dir = entry.value(QStringLiteral("dir")).toBool();
         const qint64 size = entry.value(QStringLiteral("size")).toInteger(-1);
-        if (const auto listed = leftovers.listedSizes.find(path.toCaseFolded());
+        if (const auto listed = leftovers.listedSizes.find(path);
             !dir && listed != leftovers.listedSizes.end()) {
             listed->insert(size);
             continue;
@@ -1236,7 +1237,7 @@ void collectListedLeftovers(const QJsonArray& otherOsFiles, OtherOsLeftovers& le
         if (dir) {
             leftovers.dirs.append(path);
         } else {
-            leftovers.listedSizes[path.toCaseFolded()].insert(size);
+            leftovers.listedSizes[path].insert(size);
             leftovers.files.append(path);
         }
     }
@@ -1339,7 +1340,7 @@ void removeLeftoverFile(const QDir& root, const QString& path, const OtherOsLeft
     // Regular files only, reached through real directories (no links on the way).
     if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
         return;
-    if (const auto listed = leftovers.listedSizes.constFind(path.toCaseFolded());
+    if (const auto listed = leftovers.listedSizes.constFind(path);
         listed != leftovers.listedSizes.cend() && !listed->contains(stamp.size))
         return;
     const QString absolutePath = root.filePath(path);
@@ -1694,13 +1695,20 @@ void removePreparedStaleFiles(const QDir& root, const QVector<PreparedRemoval>& 
  * that still holds anything (the user's files, a file kept for a retry) stays.
  */
 void removeEmptyStaleDirs(const QDir& root, const StaleInventory& files,
+                          const QSet<QString>& currentPaths,
                           [[maybe_unused]] const InventoryAliases& aliases,
                           const std::function<bool()>& rootStillSafe)
 {
+    // On a case-insensitive mount an old "Cache" is today's "cache": leave it.
+    QSet<QString> current;
+    for (const QString& path : currentPaths)
+        current.insert(path.toCaseFolded());
     QStringList dirs;
     for (auto it = files.stale.constBegin(); it != files.stale.constEnd(); ++it) {
-        if (!files.disputed.contains(it.key()) && it.value().value(QStringLiteral("dir")).toBool())
-            dirs.append(it.value().value(QStringLiteral("path")).toString());
+        const QString path = it.value().value(QStringLiteral("path")).toString();
+        if (!files.disputed.contains(it.key()) && it.value().value(QStringLiteral("dir")).toBool()
+            && !current.contains(path.toCaseFolded()))
+            dirs.append(path);
     }
     sortDeepestFirst(dirs);
     for (const QString& path : std::as_const(dirs)) {
@@ -1710,7 +1718,10 @@ void removeEmptyStaleDirs(const QDir& root, const StaleInventory& files,
         // A DOS short name can make a stale spelling land on a directory shipped today.
         bool missing = false;
         const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
-        if (resolved.isEmpty() || aliases.current.contains(inventoryPathKey(resolved)))
+        const QString normalized = QDir::fromNativeSeparators(resolved);
+        if (resolved.isEmpty() || !normalized.startsWith(aliases.resolvedRoot, Qt::CaseInsensitive)
+            || aliases.current.contains(inventoryPathKey(resolved))
+            || isProtectedInventoryPath(normalized.mid(aliases.resolvedRoot.size()) + QStringLiteral("/file")))
             continue;
 #endif
         removeEmptyDir(root, path, "stale directory");
@@ -1790,8 +1801,9 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
         throw std::runtime_error("Cancelled");
 
     removePreparedStaleFiles(root, removals, rootStillSafe, pending);
-    removeEmptyStaleDirs(root, files, aliases, rootStillSafe);
     removeOtherOsLeftovers(root, otherOsFiles, depots, rootStillSafe, checkCancelled);
+    // Last, so a directory the steps above emptied goes too.
+    removeEmptyStaleDirs(root, files, currentPaths, aliases, rootStillSafe);
     writeReconciledInventory(markerPath, inventory, depots, pending, rootStillSafe);
 }
 

@@ -8,7 +8,8 @@ $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 
 $BuildPath = Join-Path $Root $BuildDir
 $SdkDir = if ($env:ARACHNEL_SDK_DIR) { $env:ARACHNEL_SDK_DIR } else { Join-Path $Root ".ci\arachnel-sdk" }
-$DepotkitDir = if ($env:DEPOTKIT_DIR) { $env:DEPOTKIT_DIR } else { Join-Path $Root ".ci\depotkit" }
+$DefaultDepotkitDir = Join-Path $Root ".ci\depotkit"
+$DepotkitDir = if ($env:DEPOTKIT_DIR) { $env:DEPOTKIT_DIR } else { $DefaultDepotkitDir }
 $QtRoot = if ($env:QT_INSTALL_DIR) { $env:QT_INSTALL_DIR } else { Join-Path $Root ".ci\qt" }
 $QtVersion = $env:QT_VERSION
 $QtArch = $env:QT_WINDOWS_ARCH
@@ -35,7 +36,15 @@ if (-not (Test-Path (Join-Path $SdkDir "cmake\ArachnelPluginSdk.cmake"))) {
 
 $depotkitUrl = if ($env:DEPOTKIT_GIT_URL) { $env:DEPOTKIT_GIT_URL } else { "https://github.com/BadKiko/depotkit.git" }
 $depotkitRef = if ($env:DEPOTKIT_REF) { $env:DEPOTKIT_REF } else { "main" }
+# Refetch the build's own checkout when it is not at the pinned commit. A directory
+# given in DEPOTKIT_DIR is used as it is and never deleted.
+$ownDepotkit = $DepotkitDir -eq $DefaultDepotkitDir
+if ($ownDepotkit -and $depotkitRef -match '^[0-9a-f]{40}$' -and (Test-Path (Join-Path $DepotkitDir "CMakeLists.txt"))) {
+    $head = git -C $DepotkitDir rev-parse HEAD 2>$null
+    if ($head -ne $depotkitRef) { Remove-Item -Recurse -Force $DepotkitDir }
+}
 if (-not (Test-Path (Join-Path $DepotkitDir "CMakeLists.txt"))) {
+    if (-not $ownDepotkit) { throw "depotkit not found in DEPOTKIT_DIR=$DepotkitDir" }
     if (Test-Path $DepotkitDir) { Remove-Item -Recurse -Force $DepotkitDir }
     # Fetch by ref so a commit hash works as well as a branch name.
     git init -q $DepotkitDir
@@ -123,7 +132,7 @@ if ($useMingw) {
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Offline unit tests, here mainly for the Windows-only path checks (short names, junctions).
+# Offline unit tests, including the Windows-only ones (junctions inside the install).
 if ($useMingw) {
     & cmake --build $BuildPath --target plugin_tests -j $env:NUMBER_OF_PROCESSORS
     $TestExe = Join-Path $BuildPath "plugin_tests.exe"

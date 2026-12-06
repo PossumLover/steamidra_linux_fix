@@ -20,8 +20,18 @@ if [[ ! -f "${SDK_DIR}/cmake/ArachnelPluginSdk.cmake" ]]; then
     "${ARACHNEL_SDK_GIT_URL:-https://github.com/BadKiko/Arachnel.git}" "${SDK_DIR}"
 fi
 
-DEPOTKIT_DIR="${DEPOTKIT_DIR:-${ROOT}/.ci/depotkit}"
+DEFAULT_DEPOTKIT_DIR="${ROOT}/.ci/depotkit"
+DEPOTKIT_DIR="${DEPOTKIT_DIR:-${DEFAULT_DEPOTKIT_DIR}}"
+# Refetch the build's own checkout when it is not at the pinned commit. A directory
+# given in DEPOTKIT_DIR is used as it is and never deleted.
+if [[ "${DEPOTKIT_DIR}" == "${DEFAULT_DEPOTKIT_DIR}" && -f "${DEPOTKIT_DIR}/CMakeLists.txt" ]] \
+   && [[ "$(git -C "${DEPOTKIT_DIR}" rev-parse HEAD 2>/dev/null)" != "${DEPOTKIT_REF}" ]] \
+   && [[ "${DEPOTKIT_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+  rm -rf "${DEPOTKIT_DIR}"
+fi
 if [[ ! -f "${DEPOTKIT_DIR}/CMakeLists.txt" ]]; then
+  [[ "${DEPOTKIT_DIR}" == "${DEFAULT_DEPOTKIT_DIR}" ]] \
+    || { echo "depotkit not found in DEPOTKIT_DIR=${DEPOTKIT_DIR}" >&2; exit 1; }
   rm -rf "${DEPOTKIT_DIR}"
   # Fetch by ref so a commit hash works as well as a branch name.
   git init -q "${DEPOTKIT_DIR}"

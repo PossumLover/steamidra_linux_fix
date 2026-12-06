@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QLocale>
+#include <QProcess>
 #include <QtTest>
 
 #include <stdexcept>
@@ -77,6 +78,9 @@ private slots:
     void otherOsCleanup();
     void otherOsStopsBeforeNextRemoval();
     void otherOsBundleKeepsShippedAndProtected();
+#if defined(Q_OS_WIN)
+    void cleanupNeverFollowsJunctions();
+#endif
     void reconcileWritesAndMergesInventory();
     void reconcileRetriesChangedFile();
     void reconcileRejectsUnsafeInputs_data();
@@ -104,7 +108,7 @@ void PluginTests::otherOsCleanup()
     const QDir root(parent.filePath(u"install"_s));
     const QStringList kept{u"shared.dat"_s, u"Saved/save.dat"_s, u"custom.dat"_s,
                            u"steam_appid.txt"_s, u"nonempty/custom"_s,
-                           u"Keep.app/Saved/steam_appid.txt"_s};
+                           u"Keep.app/Saved/steam_appid.txt"_s, u"case.dat"_s};
     QVERIFY(writeFile(root, u"duplicate.dat"_s));
     for (const QString& path : kept)
         QVERIFY(writeFile(root, path));
@@ -116,7 +120,9 @@ void PluginTests::otherOsCleanup()
         fileEntry(u"other.dat"_s), fileEntry(u"shared.dat"_s), fileEntry(u"Saved/save.dat"_s),
         fileEntry(u"custom.dat"_s, "other size"),
         // Two other-OS depots can ship one path at different sizes: either size goes.
-        fileEntry(u"duplicate.dat"_s, "other size"), fileEntry(u"DUPLICATE.dat"_s),
+        fileEntry(u"duplicate.dat"_s, "other size"), fileEntry(u"duplicate.dat"_s),
+        // Another spelling is another file on a case-sensitive disk: its size does not count.
+        fileEntry(u"case.dat"_s, "other size"), fileEntry(u"CASE.dat"_s),
         fileEntry(u"steam_appid.txt"_s), fileEntry(u"../outside"_s), fileEntry(u"missing"_s),
         fileEntry(u"nonempty"_s), dirEntry(u"Old.app"_s), dirEntry(u"Keep.app"_s),
         dirEntry(u"empty"_s), dirEntry(u"empty/child"_s)};
@@ -186,6 +192,40 @@ void PluginTests::otherOsBundleKeepsShippedAndProtected()
     // Only a .app is emptied whole: another listed directory keeps unlisted files.
     QVERIFY(root.exists(u"Plain/unlisted.bin"_s));
 }
+
+#if defined(Q_OS_WIN)
+void PluginTests::cleanupNeverFollowsJunctions()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir parent(temp.path());
+    QVERIFY(parent.mkpath(u"install"_s));
+    QVERIFY(writeFile(parent, u"outside/other.dat"_s));
+    QVERIFY(writeFile(parent, u"outside/stale.dat"_s));
+    QVERIFY(parent.mkpath(u"outside/empty"_s));
+    const QDir root(parent.filePath(u"install"_s));
+    const int made = QProcess::execute(u"cmd.exe"_s,
+        {u"/c"_s, u"mklink"_s, u"/J"_s, QDir::toNativeSeparators(root.filePath(u"link"_s)),
+         QDir::toNativeSeparators(parent.filePath(u"outside"_s))});
+    if (made != 0)
+        QSKIP("cannot create a junction here");
+    QVERIFY(root.exists(u"link/other.dat"_s));
+
+    removeOtherOsLeftovers(root, {fileEntry(u"link/other.dat"_s), dirEntry(u"link/empty"_s),
+                                  dirEntry(u"link"_s)},
+                           {}, [] { return true; }, [] {});
+    const auto old = inventory({depot(u"101"_s, {fileEntry(u"link/stale.dat"_s),
+                                                 dirEntry(u"link/empty"_s), dirEntry(u"link"_s)})});
+    QVERIFY(writeFile(root, markerName, QJsonDocument(old).toJson()));
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(u"cannot safely inspect stale"_s));
+    reconcileInventory(root.path(), inventory({depot(u"101"_s, {})}), [] {}, [] { return true; });
+
+    QVERIFY(parent.exists(u"outside/other.dat"_s));
+    QVERIFY(parent.exists(u"outside/stale.dat"_s));
+    QVERIFY(parent.exists(u"outside/empty"_s));
+    QVERIFY(QFileInfo(root.filePath(u"link"_s)).isJunction());
+}
+#endif
 
 void PluginTests::reconcileWritesAndMergesInventory()
 {

@@ -50,8 +50,8 @@ jobs:
         run: bash scripts/ci/build-plugin.sh
 
   windows-tests:
-    # Same runner and script as the release build. The Windows-only path checks
-    # (DOS short names, junctions) run only here.
+    # Same runner and script as the release build. Windows path handling (reparse
+    # points, the resolved-path checks) runs only here.
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
