@@ -407,14 +407,16 @@ using arachnel::core::LaunchInfo;
 
 QString launchAppId(const arachnel::core::LibraryGame& local)
 {
-    QString appId = local.steamAppId;
+    QString appId = local.steamAppId.trimmed();
     if (appId.isEmpty() && local.id.startsWith(QStringLiteral("steam-")))
-        appId = local.id.mid(6);
+        appId = local.id.mid(6).trimmed();
     if (appId.isEmpty())
-        appId = local.magnetUri;
+        appId = local.magnetUri.trimmed();
     if (appId.startsWith(QStringLiteral("steam://app/")))
-        appId = appId.mid(QStringLiteral("steam://app/").size());
-    return appId;
+        appId = appId.mid(QStringLiteral("steam://app/").size()).trimmed();
+
+    static const QRegularExpression digits(QStringLiteral("\\A[0-9]+\\z"));
+    return digits.match(appId).hasMatch() ? appId : QString();
 }
 
 QString launchMarkerPath(const QString& installPath)
@@ -442,8 +444,8 @@ LaunchInfo executableLaunch(const QString& path, const QString& workingDirectory
 {
     LaunchInfo info;
     info.executable = path;
-    info.workingDirectory = workingDirectory.isEmpty() ? QFileInfo(path).absolutePath()
-                                                       : workingDirectory;
+    info.workingDirectory = QFileInfo(workingDirectory).isDir() ? workingDirectory
+                                                                : QFileInfo(path).absolutePath();
     info.arguments = arguments;
     return info;
 }
@@ -452,10 +454,21 @@ std::optional<LaunchInfo> selectedOptionLaunch(const QVector<GameLaunchOption>& 
                                               const QString& selectedId)
 {
     for (const auto& opt : options) {
-        if (opt.id == selectedId && !opt.executable.isEmpty() && QFileInfo::exists(opt.executable))
+        if (opt.id == selectedId && QFileInfo(opt.executable).isFile())
             return executableLaunch(opt.executable, opt.workingDirectory, opt.arguments);
     }
     return std::nullopt;
+}
+
+QStringList markerArguments(const QJsonArray& args)
+{
+    QStringList arguments;
+    for (const QJsonValue& value : args) {
+        const QString arg = value.toString().trimmed();
+        if (!arg.isEmpty())
+            arguments.append(arg);
+    }
+    return arguments;
 }
 
 std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSourceOnly)
@@ -468,20 +481,13 @@ std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSour
         return std::nullopt;
 
     const QString path = launch.value(QStringLiteral("path")).toString();
-    const QString base = QFileInfo(path).fileName();
-    if (base.compare(QStringLiteral("cmd.exe"), Qt::CaseInsensitive) == 0 || !QFileInfo::exists(path))
+    const QFileInfo executable(path);
+    if (executable.fileName().compare(QStringLiteral("cmd.exe"), Qt::CaseInsensitive) == 0
+        || !executable.isFile())
         return std::nullopt;
 
-    const QString wd = launch.value(QStringLiteral("workingDirectory")).toString();
-    const QString workingDirectory = !wd.isEmpty() && QDir(wd).exists() ? wd : QString();
-    QStringList arguments;
-    const QJsonArray args = launch.value(QStringLiteral("arguments")).toArray();
-    for (const QJsonValue& value : args) {
-        const QString arg = value.toString().trimmed();
-        if (!arg.isEmpty())
-            arguments.append(arg);
-    }
-    return executableLaunch(path, workingDirectory, arguments);
+    return executableLaunch(path, launch.value(QStringLiteral("workingDirectory")).toString(),
+                            markerArguments(launch.value(QStringLiteral("arguments")).toArray()));
 }
 
 void cacheResolvedLaunch(const QString& markerPath, const ResolvedLaunchExe& resolved,
@@ -530,8 +536,7 @@ GameLaunchOption parseLaunchOption(const QJsonObject& obj)
     if (opt.executable.isEmpty())
         opt.executable = obj.value(QStringLiteral("executable")).toString();
     opt.workingDirectory = obj.value(QStringLiteral("workingDirectory")).toString();
-    for (const auto& arg : obj.value(QStringLiteral("arguments")).toArray())
-        opt.arguments.append(arg.toString());
+    opt.arguments = markerArguments(obj.value(QStringLiteral("arguments")).toArray());
     opt.type = obj.value(QStringLiteral("type")).toString();
     opt.isDefault = obj.value(QStringLiteral("isDefault")).toBool(false);
     return opt;
@@ -546,7 +551,7 @@ QVector<GameLaunchOption> cachedLaunchOptions(const QString& markerPath)
         if (!value.isObject())
             continue;
         const auto opt = parseLaunchOption(value.toObject());
-        if (!opt.executable.isEmpty() && QFileInfo::exists(opt.executable))
+        if (QFileInfo(opt.executable).isFile())
             out.append(opt);
     }
     return out;

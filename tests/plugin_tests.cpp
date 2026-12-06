@@ -582,8 +582,9 @@ void PluginTests::pluginLaunchUsesSelectedOptionThenSteamMarker()
     const QString staleWorkDir = root.filePath(u"missing"_s);
     const QJsonObject selected{{u"id"_s, u"extra"_s}, {u"title"_s, u"Extra mode"_s},
                                {u"executable"_s, cached}, {u"workingDirectory"_s, staleWorkDir},
-                               {u"arguments"_s, QJsonArray{u" --extra "_s, 7, u""_s}},
+                               {u"arguments"_s, QJsonArray{u" --extra "_s, 7, u""_s, u" "_s}},
                                {u"type"_s, u"option"_s}, {u"isDefault"_s, true}};
+    const QJsonObject noWorkDir{{u"id"_s, u"no-work-dir"_s}, {u"path"_s, cached}};
     const QJsonObject directory{{u"id"_s, u"dir"_s}, {u"path"_s, root.filePath(u"directory"_s)},
                                 {u"executable"_s, cached}};
     const QJsonObject missing{{u"id"_s, u"missing"_s}, {u"path"_s, staleWorkDir},
@@ -592,7 +593,8 @@ void PluginTests::pluginLaunchUsesSelectedOptionThenSteamMarker()
                              {u"path"_s, cached}, {u"workingDirectory"_s, staleWorkDir},
                              {u"arguments"_s, QJsonArray{u" --steam "_s, 7, u" "_s, u"two words"_s}}};
     const auto marker = QJsonDocument(QJsonObject{
-        {u"launch"_s, launch}, {u"launchOptions"_s, QJsonArray{7, missing, selected, directory}}
+        {u"launch"_s, launch},
+        {u"launchOptions"_s, QJsonArray{7, missing, selected, directory, noWorkDir}}
     }).toJson();
     QVERIFY(writeFile(root, launchMarkerName, marker));
 
@@ -602,24 +604,23 @@ void PluginTests::pluginLaunchUsesSelectedOptionThenSteamMarker()
     QCOMPARE(options[0].title, u"Extra mode"_s);
     QCOMPARE(options[0].type, u"option"_s);
     QVERIFY(options[0].isDefault);
-    QCOMPARE(options[1].id, u"dir"_s);
-    // ODD: A cached option accepts a directory as its executable and prefers path over executable.
-    QCOMPARE(options[1].executable, root.filePath(u"directory"_s));
+    QCOMPARE(options[0].arguments, QStringList{u"--extra"_s});
+    QCOMPARE(options[1].id, u"no-work-dir"_s);
     QVERIFY(!options[1].isDefault);
-    local.selectedLaunchOptionId = u"dir"_s;
-    const auto directoryInfo = plugin.launchInfo(local);
-    QCOMPARE(directoryInfo.executable, options[1].executable);
-    QCOMPARE(directoryInfo.workingDirectory, root.path());
 
     local.selectedLaunchOptionId = u"extra"_s;
     const auto selectedInfo = plugin.launchInfo(local);
     QCOMPARE(selectedInfo.executable, cached);
-    // ODD: Selected options keep a nonexistent working directory and untrimmed/empty arguments.
-    QCOMPARE(selectedInfo.workingDirectory, staleWorkDir);
-    QCOMPARE(selectedInfo.arguments, (QStringList{u" --extra "_s, {}, {}}));
+    QCOMPARE(selectedInfo.workingDirectory, root.filePath(u"bin"_s));
     QCOMPARE(selectedInfo.arguments, options[0].arguments);
 
-    for (const QString& selection : {QString(), u"missing"_s}) {
+    local.selectedLaunchOptionId = u"no-work-dir"_s;
+    const auto noWorkDirInfo = plugin.launchInfo(local);
+    QCOMPARE(noWorkDirInfo.executable, cached);
+    QCOMPARE(noWorkDirInfo.workingDirectory, root.filePath(u"bin"_s));
+    QVERIFY(noWorkDirInfo.arguments.isEmpty());
+
+    for (const QString& selection : {QString(), u"missing"_s, u"dir"_s}) {
         local.selectedLaunchOptionId = selection;
         const auto info = plugin.launchInfo(local);
         QCOMPARE(info.executable, cached);
@@ -669,15 +670,17 @@ void PluginTests::pluginLaunchResolvesThenUsesLegacyMarker()
     QCOMPARE(fallback.workingDirectory, root.filePath(u"bin"_s));
     QCOMPARE(fallback.arguments, QStringList{u"--old"_s});
 
-    auto command = launch;
-    command.insert(u"path"_s, root.filePath(u"Cmd.Exe"_s));
-    command.insert(u"source"_s, u"steam"_s);
-    marker.insert(u"launch"_s, command);
-    QVERIFY(writeMarker());
-    const auto noLaunch = plugin.launchInfo(local);
-    QVERIFY(noLaunch.executable.isEmpty());
-    QVERIFY(noLaunch.arguments.isEmpty());
-    QCOMPARE(noLaunch.workingDirectory, local.installPath);
+    for (const QString& path : {u"Cmd.Exe"_s, u"bin"_s}) {
+        auto invalidLaunch = launch;
+        invalidLaunch.insert(u"path"_s, root.filePath(path));
+        invalidLaunch.insert(u"source"_s, u"steam"_s);
+        marker.insert(u"launch"_s, invalidLaunch);
+        QVERIFY(writeMarker());
+        const auto noLaunch = plugin.launchInfo(local);
+        QVERIFY(noLaunch.executable.isEmpty());
+        QVERIFY(noLaunch.arguments.isEmpty());
+        QCOMPARE(noLaunch.workingDirectory, local.installPath);
+    }
 }
 
 void PluginTests::pluginLaunchSteamFallback_data()
@@ -686,10 +689,11 @@ void PluginTests::pluginLaunchSteamFallback_data()
     QTest::addColumn<QString>("id");
     QTest::addColumn<QString>("magnetUri");
     QTest::addColumn<QString>("appId");
-    QTest::newRow("explicit") << u"steam://app/100"_s << u"steam-200"_s << u"300"_s << u"100"_s;
+    QTest::newRow("explicit") << u" steam://app/100 "_s << u"steam-200"_s << u"300"_s << u"100"_s;
     QTest::newRow("entry-id") << QString() << u"steam-200"_s << u"300"_s << u"200"_s;
-    // ODD: Unlike install, launch passes an untrimmed, nonnumeric magnet through to Steam.
-    QTest::newRow("magnet") << QString() << u"other-200"_s << u" raw "_s << u" raw "_s;
+    QTest::newRow("numeric-magnet") << QString() << u"other-200"_s << u" 300 "_s << u"300"_s;
+    QTest::newRow("magnet-uri") << QString() << u"other-200"_s << u" magnet:?xt=urn:btih:abcd "_s << QString();
+    QTest::newRow("mixed-app-id") << u"100x"_s << QString() << QString() << QString();
     QTest::newRow("empty") << QString() << u"other-200"_s << QString() << QString();
 }
 
@@ -777,7 +781,7 @@ void PluginTests::pluginDetectUpdate_data()
     QTest::newRow("no-metadata") << none << none << none << none << none;
     QTest::newRow("first-version") << none << u"100"_s << newDay << oldDay << u"100"_s;
     QTest::newRow("changed-build") << u"100"_s << u"101"_s << newDay << oldDay << u"101"_s;
-    // ODD: Any differing build IDs count as an update, even a numerically older remote build.
+    // Steam can roll a branch back, so any build ID change is an update to what the store serves.
     QTest::newRow("lower-build") << u"101"_s << u"100"_s << newDay << oldDay << u"100"_s;
     QTest::newRow("build-replaces-date") << newDay << u"100"_s << newDay << oldDay << u"100"_s;
     QTest::newRow("first-upload") << none << none << none << (newDay + u"T00:00:00Z"_s) << newDay;
@@ -786,14 +790,17 @@ void PluginTests::pluginDetectUpdate_data()
         << u"2025-02-01T23:00:00Z"_s << oldDay;
     QTest::newRow("offset-same-instant") << none << none << u"2025-02-01T23:00:00Z"_s
         << u"2025-02-02T01:00:00+02:00"_s << none;
-    // ODD: Invalid upload dates compare as raw strings and the returned label is truncated.
+    // When the catalog sends an invalid upload date, compare the raw strings and show
+    // the first ten characters as a best-effort date label.
     QTest::newRow("invalid-upload") << none << none << newDay << u"unknown upload"_s << u"unknown up"_s;
     QTest::newRow("older-date-version") << newDay << oldDay << none << none << none;
     QTest::newRow("upload-outranks-older-date-version") << newDay << oldDay << oldDay << newDay << oldDay;
     QTest::newRow("newer-date-version-equal-upload") << oldDay << newDay << oldDay << oldDay << newDay;
-    // ODD: A newer date version wins even when the upload date comparison says it is older.
+    // Catalogs label versions with dates, so a newer date version can signal an update
+    // even when the upload date is older.
     QTest::newRow("newer-date-version-older-upload") << oldDay << newDay << newDay << oldDay << newDay;
-    // ODD: A timestamp-shaped version is treated like a build ID rather than a date.
+    // Catalogs can also use timestamps as version labels; treat those as build IDs
+    // and reserve date ordering for date-only versions.
     QTest::newRow("timestamp-version") << newDay << (oldDay + u"T00:00:00Z"_s)
         << newDay << oldDay << (oldDay + u"T00:00:00Z"_s);
 }
