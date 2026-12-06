@@ -74,7 +74,14 @@ QString steamExecutablePath()
 } // namespace
 
 SteamidraPlugin::SteamidraPlugin(QString rootPath)
-    : m_rootPath(std::move(rootPath))
+    : SteamidraPlugin(std::move(rootPath), runInstallPipeline, {})
+{
+}
+
+SteamidraPlugin::SteamidraPlugin(QString rootPath, InstallPipeline pipeline, QString settingsFilePath)
+    : m_rootPath(std::move(rootPath)),
+      m_installPipeline(std::move(pipeline)),
+      m_settingsFilePath(std::move(settingsFilePath))
 {
 }
 
@@ -114,6 +121,8 @@ QStringList SteamidraPlugin::capabilities() const
 
 QString SteamidraPlugin::settingsPath() const
 {
+    if (!m_settingsFilePath.isEmpty())
+        return m_settingsFilePath;
     const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     const QString dir = base + QStringLiteral("/plugins/steamidra");
     QDir().mkpath(dir);
@@ -636,6 +645,54 @@ QVector<arachnel::core::GameLaunchOption> SteamidraPlugin::launchOptions(
     return out;
 }
 
+namespace {
+
+QString ownedDownloadAppId(const QString& magnetUri, const QString& entryId)
+{
+    QString appId = magnetUri.trimmed();
+    if (appId.startsWith(QStringLiteral("steam://app/")))
+        appId = appId.mid(QStringLiteral("steam://app/").size()).trimmed();
+    if (appId.startsWith(QStringLiteral("steam-")))
+        appId = appId.mid(6).trimmed();
+    if (appId.isEmpty() && entryId.startsWith(QStringLiteral("steam-")))
+        appId = entryId.mid(6).trimmed();
+    return appId;
+}
+
+QString ownedDownloadAppIdError(const QString& appId)
+{
+    if (appId.isEmpty())
+        return QStringLiteral("Missing Steam App ID");
+    bool appOk = false;
+    const qulonglong appNum = appId.toULongLong(&appOk);
+    if (!appOk || appNum == 0 || appNum > 0xffffffffu)
+        return QStringLiteral("Steam App ID is not a valid number");
+    return {};
+}
+
+arachnel::core::InstallResult ownedDownloadResult(const InstallPipelineResult& pipe,
+                                                  const QString& targetPath, bool wasCancelled)
+{
+    arachnel::core::InstallResult result;
+    if (wasCancelled) {
+        result.error = QStringLiteral("Cancelled");
+        return result;
+    }
+    if (!pipe.ok) {
+        result.error = pipe.error.isEmpty() ? QStringLiteral("Install failed") : pipe.error;
+        return result;
+    }
+    result.success = true;
+    result.installPath = pipe.installPath.isEmpty() ? targetPath : pipe.installPath;
+    if (result.installPath.isEmpty()) {
+        result.success = false;
+        result.error = QStringLiteral("Install path is empty");
+    }
+    return result;
+}
+
+} // namespace
+
 arachnel::core::InstallResult SteamidraPlugin::startOwnedDownload(
     const arachnel::core::InstallContext& ctx,
     const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress) const
@@ -651,13 +708,7 @@ arachnel::core::InstallResult SteamidraPlugin::startOwnedDownload(
     const QString installMode = ctx.installMode;
     QString targetPath = ctx.targetPath.trimmed();
     targetPath.replace(QLatin1Char('\\'), QLatin1Char('/'));
-    QString appId = ctx.magnetUri.trimmed();
-    if (appId.startsWith(QStringLiteral("steam://app/")))
-        appId = appId.mid(QStringLiteral("steam://app/").size()).trimmed();
-    if (appId.startsWith(QStringLiteral("steam-")))
-        appId = appId.mid(6).trimmed();
-    if (appId.isEmpty() && entryId.startsWith(QStringLiteral("steam-")))
-        appId = entryId.mid(6).trimmed();
+    const QString appId = ownedDownloadAppId(ctx.magnetUri, entryId);
     QStringList selectedAddonIds;
     selectedAddonIds.reserve(ctx.selectedAddonIds.size());
     for (const QString& rawId : ctx.selectedAddonIds) {
@@ -670,16 +721,9 @@ arachnel::core::InstallResult SteamidraPlugin::startOwnedDownload(
                       << "addons" << selectedAddonIds.join(QLatin1Char(','))
                       << "target" << targetPath;
 
-    if (appId.isEmpty()) {
-        result.error = QStringLiteral("Missing Steam App ID");
+    result.error = ownedDownloadAppIdError(appId);
+    if (!result.error.isEmpty())
         return result;
-    }
-    bool appOk = false;
-    const qulonglong appNum = appId.toULongLong(&appOk);
-    if (!appOk || appNum == 0 || appNum > 0xffffffffu) {
-        result.error = QStringLiteral("Steam App ID is not a valid number");
-        return result;
-    }
 
     {
         QMutexLocker lock(&m_cancelMutex);
@@ -721,8 +765,8 @@ arachnel::core::InstallResult SteamidraPlugin::startOwnedDownload(
         installMode.compare(QStringLiteral("update"), Qt::CaseInsensitive) == 0
         || installMode.compare(QStringLiteral("force"), Qt::CaseInsensitive) == 0;
     const InstallPipelineResult pipe =
-        runInstallPipeline(m_rootPath, appId, title, targetPath, settings, forceUpdate,
-                           selectedAddonIds, onProgress, cancelled, ctrl, beginCleanup);
+        m_installPipeline(m_rootPath, appId, title, targetPath, settings, forceUpdate,
+                          selectedAddonIds, onProgress, cancelled, ctrl, beginCleanup);
 
     {
         QMutexLocker lock(&m_downloadCtrlMutex);
@@ -736,22 +780,7 @@ arachnel::core::InstallResult SteamidraPlugin::startOwnedDownload(
         wasCancelled = m_cancelledJobs.remove(jobId);
         m_cleanupJobs.remove(jobId);
     }
-    if (wasCancelled) {
-        result.error = QStringLiteral("Cancelled");
-        return result;
-    }
-    if (!pipe.ok) {
-        result.error = pipe.error.isEmpty() ? QStringLiteral("Install failed") : pipe.error;
-        return result;
-    }
-    result.success = true;
-    result.installPath = pipe.installPath.isEmpty() ? targetPath : pipe.installPath;
-    if (result.installPath.isEmpty()) {
-        result.success = false;
-        result.error = QStringLiteral("Install path is empty");
-        return result;
-    }
-    return result;
+    return ownedDownloadResult(pipe, targetPath, wasCancelled);
 }
 
 void SteamidraPlugin::cancelOwnedDownload(const QString& jobId) const

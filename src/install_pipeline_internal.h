@@ -30,6 +30,19 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
                         const std::function<void()>& checkCancelled,
                         const std::function<bool()>& beginCleanup);
 using DepotkitDownload = std::function<decltype(depotkit_download)>;
+struct InstallPipelineServices {
+    SteamInfoGet relayGet;
+    SteamInfoGet steamInfoGet;
+    DepotkitDownload download;
+};
+
+InstallPipelineResult runInstallPipeline(
+    const QString& pluginRoot, const QString& appid, const QString& title, const QString& targetPath,
+    const PluginSettings& settings, bool force, const QStringList& selectedAddonIds,
+    const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
+    const std::function<bool()>& shouldCancel, depotkit_control* downloadCtrl,
+    const std::function<bool()>& beginCleanup, const InstallPipelineServices& services);
+
 QJsonObject runDepotkit(
     const QString& appid, const LuaParsed& parsed, const QString& dest, const QString& staging,
     const QString& depotOs, bool forceUpdate,

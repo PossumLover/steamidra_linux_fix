@@ -1,6 +1,6 @@
 #pragma once
 
-#include "plugin_interface.h"
+#include "install_pipeline.h"
 
 #include <depotkit.h>
 
@@ -18,6 +18,7 @@ class SteamidraPlugin final : public arachnel::core::ISourcePlugin
 {
 public:
     explicit SteamidraPlugin(QString rootPath);
+    SteamidraPlugin(QString rootPath, InstallPipeline pipeline, QString settingsFilePath);
 
     QString id() const override;
     QString name() const override;
@@ -74,6 +75,8 @@ private:
     void ensureCatalogSeeded() const;
 
     QString m_rootPath;
+    InstallPipeline m_installPipeline;
+    QString m_settingsFilePath;
     mutable QVector<arachnel::core::CatalogEntry> m_catalog;
     mutable bool m_catalogLoaded = false;
     mutable bool m_forceCatalogResync = false;

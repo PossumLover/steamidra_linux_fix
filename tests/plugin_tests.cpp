@@ -135,6 +135,13 @@ private slots:
     void filterDepots_data();
     void filterDepots();
     void filterDepotsManifestFallback();
+    void filterDepotsKeepsIndependentMaps();
+    void installPipeline_data();
+    void installPipeline();
+    void ownedDownloadValidation_data();
+    void ownedDownloadValidation();
+    void ownedDownloadResult_data();
+    void ownedDownloadResult();
     void collectLaunchMetadata();
     void collectLaunchHeuristic();
     void pluginLaunchUsesSelectedOptionThenSteamMarker();
@@ -470,6 +477,332 @@ void PluginTests::filterDepotsManifestFallback()
     QCOMPARE(parsed.manifests.keys(), QStringList{u"101"_s});
     QCOMPARE(parsed.depots.keys(), QStringList{u"101"_s});
     QVERIFY(parsed.depots.value(u"101"_s).isEmpty());
+}
+
+void PluginTests::filterDepotsKeepsIndependentMaps()
+{
+    LuaParsed parsed{{{u"101"_s, u"key"_s}},
+                     {{u"102"_s, u"42"_s}, {u"300"_s, u"43"_s}},
+                     {{u"101"_s, u"linux"_s}}};
+    const QJsonObject depots{
+        {u"101"_s, QJsonObject{{u"config"_s, QJsonObject{{u"oslist"_s, u" "_s}}}}},
+        {u"300"_s, QJsonObject{{u"dlcappid"_s, 700},
+                               {u"config"_s, QJsonObject{{u"oslist"_s, u" WINDOWS "_s}}}}}};
+    int timeout = 0;
+    filterPrimaryDepots(u"100"_s, parsed, false, {},
+                        [&](const QString&, int ms, const auto&, QString*) {
+        timeout = ms;
+        return steamInfo({{u"depots"_s, depots}});
+    });
+    QCOMPARE(timeout, 45000);
+    QCOMPARE(parsed.depots, (QMap<QString, QString>{{u"101"_s, u"key"_s}}));
+    QCOMPARE(parsed.manifests, (QMap<QString, QString>{{u"102"_s, u"42"_s}}));
+    QCOMPARE(parsed.depotOsList,
+             (QHash<QString, QString>{{u"101"_s, u"linux"_s}, {u"300"_s, u"windows"_s}}));
+}
+
+void PluginTests::installPipeline_data()
+{
+    QTest::addColumn<bool>("force");
+    QTest::addColumn<bool>("executable");
+    QTest::addColumn<bool>("cancel");
+    QTest::addColumn<bool>("blockedMarker");
+    QTest::newRow("exe-and-library-path") << false << true << false << false;
+    QTest::newRow("steam-fallback-and-explicit-path") << true << false << false << false;
+    QTest::newRow("cancelled-before-download") << false << false << true << false;
+    QTest::newRow("marker-cannot-be-written") << true << false << false << true;
+}
+
+void PluginTests::installPipeline()
+{
+    QFETCH(bool, force);
+    QFETCH(bool, executable);
+    QFETCH(bool, cancel);
+    QFETCH(bool, blockedMarker);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(root.mkpath(u"steam/steamapps"_s));
+    PluginSettings settings;
+    settings.steamPath = root.filePath(u"steam"_s);
+    settings.libraryFolder = root.filePath(u"library"_s);
+    settings.relayBaseUrl = u" https://relay.invalid "_s;
+    settings.relayClientToken = u"fake-token"_s;
+    settings.depotOs = force ? u" LiNuX "_s : u" AuTo "_s;
+    settings.autoEmbedOnlineFix = false;
+    settings.includeDlc = false;
+    const QDir install(root.filePath(force ? u"explicit/game"_s : u"library/Test-Game_"_s));
+    QString target = force ? u"  "_s + install.path() + u"  "_s : QString();
+    target.replace(u'/', u'\\');
+    if (blockedMarker) {
+        QVERIFY(install.mkpath(launchMarkerName));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(u"cannot write install marker"_s));
+    }
+
+    const QByteArray lua = "addappid(100, 1, \"" + QByteArray(64, 'a') + "\")\n"
+        "addappid(101, 1, \"" + QByteArray(64, 'b') + "\")\n"
+        "addappid(300, 1, \"" + QByteArray(64, 'c') + "\")\nsetManifestid(101, \"1\")";
+    QStringList requests;
+    QList<int> relayTimeouts;
+    QStringList relayTokens;
+    // One stored ZIP entry is enough for the relay reader; depotkit itself is stubbed.
+    const auto manifestZip = [] {
+        const QByteArray name = "101_42.manifest";
+        const QByteArray contents = "fake manifest";
+        QByteArray header(30, '\0');
+        header.replace(0, 4, "PK\x03\x04");
+        header[18] = char(contents.size());
+        header[22] = char(contents.size());
+        header[26] = char(name.size());
+        return header + name + contents;
+    };
+    const auto relay = [&](const QString& url, int ms, const auto& headers, QString*) {
+        requests.append(url);
+        relayTimeouts.append(ms);
+        relayTokens.append(headers.value(u"X-Arachnel-Token"_s));
+        if (url.endsWith(u"=lua"_s))
+            return lua;
+        // This row opts into DLC; the Lua key can be used with a manifest from the same ZIP.
+        QByteArray zip = manifestZip();
+        if (force)
+            zip += manifestZip().replace("101_42.manifest", "300_77.manifest");
+        return zip;
+    };
+    const auto info = [&](const QString& url, int, const auto&, QString*) {
+        requests.append(url);
+        QJsonObject app{{u"depots"_s, QJsonObject{
+            {u"101"_s, QJsonObject{{u"config"_s, QJsonObject{{u"oslist"_s, u"windows,linux"_s}}}}},
+            {u"300"_s, QJsonObject{{u"config"_s, QJsonObject{{u"oslist"_s, u"linux"_s}}}}}}}};
+        if (executable) {
+            auto entry = launchEntry(u"bin/Game.exe"_s, u"default"_s, u"windows"_s);
+            entry.insert(u"arguments"_s, u"--mode test"_s);
+            app.insert(u"config"_s, QJsonObject{{u"launch"_s, QJsonObject{{u"0"_s, entry}}}});
+        }
+        return steamInfo(app);
+    };
+
+    QList<uint32_t> depotIds;
+    QStringList manifestNames;
+    QString destination;
+    bool madeExe = false;
+    const auto download = [&](const depotkit_request* req, depotkit_progress_fn, void*,
+                              depotkit_control*) {
+        destination = QDir::fromNativeSeparators(QString::fromUtf8(req->install_dir));
+        for (size_t i = 0; i < req->depot_count; ++i) {
+            depotIds.append(req->depots[i].depot_id);
+            manifestNames.append(QFileInfo(QString::fromUtf8(req->depots[i].manifest_path)).fileName());
+        }
+        if (executable)
+            madeExe = writeFile(install, u"bin/Game.exe"_s);
+        return DEPOTKIT_OK;
+    };
+    QStringList progress;
+    QString finalStatus;
+    int finalPercent = -1;
+    bool cleanup = false;
+    const auto result = runInstallPipeline(
+        root.path(), u" 100 "_s, u" Test: - Game_! "_s, target, settings, force,
+        force ? QStringList{u" steam-700 "_s, u"junk"_s, u" "_s, u"700"_s} : QStringList{},
+        [&](const auto& p) {
+            progress.append(p.detail);
+            finalStatus = p.status;
+            finalPercent = p.percent;
+        },
+        [&] { return cancel; }, nullptr, [&] { cleanup = true; return true; },
+        {relay, info, download});
+    QCOMPARE(relayTimeouts, (QList<int>{120000, 120000}));
+    QCOMPARE(relayTokens, (QStringList{u"fake-token"_s, u"fake-token"_s}));
+    const auto steamUrl = u"https://api.steamcmd.net/v1/info/100"_s;
+    QCOMPARE(requests.mid(0, 3), (QStringList{u"https://relay.invalid/v1/download/100?file_type=lua"_s,
+                                             u"https://relay.invalid/v1/download/100?file_type=manifest"_s,
+                                             steamUrl}));
+    QCOMPARE(readFile(root, u"steam/config/stplug-in/100.lua"_s), lua);
+    QCOMPARE(progress.mid(0, 4), (QStringList{u"Getting game info…"_s, u"Relay (lua)…"_s,
+                                            u"Relay (manifest)…"_s,
+                                            force ? u"Updating…"_s : u"Downloading..."_s}));
+    QVERIFY(!cleanup); // No usable manifest inventory from the fake download.
+    QVERIFY(!install.exists(markerName));
+    if (cancel) {
+        QVERIFY(!result.ok);
+        QCOMPARE(result.error, u"Cancelled"_s);
+        QVERIFY(result.installPath.isEmpty());
+        QVERIFY(depotIds.isEmpty());
+        QVERIFY(!install.exists(launchMarkerName));
+        QCOMPARE(requests.size(), 3);
+        QCOMPARE(progress.size(), 4);
+        return;
+    }
+
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QCOMPARE(madeExe, executable);
+    QCOMPARE(result.installPath, install.path());
+    QCOMPARE(destination, install.path());
+    QCOMPARE(result.mode, u"depotkit"_s);
+    QVERIFY(result.onlineFix.isEmpty());
+    QCOMPARE(depotIds, (force ? QList<uint32_t>{101, 300} : QList<uint32_t>{101}));
+    QCOMPARE(manifestNames, (force ? QStringList{u"101_42.manifest"_s, u"300_77.manifest"_s}
+                                   : QStringList{u"101_42.manifest"_s}));
+    QCOMPARE(requests.mid(3), (QStringList{steamUrl, steamUrl}));
+    QCOMPARE(progress.mid(4), (QStringList{
+        force ? u"Steam CDN · 2 depot(s)…"_s : u"Steam CDN · 1 depot(s)…"_s, u"Installed"_s}));
+    QCOMPARE(finalStatus, u"completed"_s);
+    QCOMPARE(finalPercent, 100);
+    if (executable) {
+        QCOMPARE(result.launch.value(u"type"_s).toString(), u"exe"_s);
+        QCOMPARE(result.launch.value(u"path"_s).toString(), install.filePath(u"bin/Game.exe"_s));
+        QCOMPARE(result.launch.value(u"workingDirectory"_s).toString(), install.filePath(u"bin"_s));
+        QCOMPARE(result.launch.value(u"arguments"_s).toArray(), (QJsonArray{u"--mode"_s, u"test"_s}));
+        QCOMPARE(result.launch.value(u"source"_s).toString(), u"steam"_s);
+    } else {
+        QCOMPARE(result.launch, (QJsonObject{{u"type"_s, u"steam"_s},
+                                             {u"uri"_s, u"steam://rungameid/100"_s}}));
+    }
+    if (blockedMarker) {
+        // The files are installed, so the install still completes; the failed marker is logged.
+        QVERIFY(QFileInfo(install.filePath(launchMarkerName)).isDir());
+        return;
+    }
+    const auto marker = QJsonDocument::fromJson(readFile(install, launchMarkerName)).object();
+    QCOMPARE(marker.value(u"appid"_s).toString(), u"100"_s);
+    QCOMPARE(marker.value(u"mode"_s).toString(), result.mode);
+    QCOMPARE(marker.value(u"launch"_s).toObject(), result.launch);
+    QCOMPARE(marker.value(u"selectedDlc"_s).toArray(), (force ? QJsonArray{u"700"_s} : QJsonArray{}));
+    QJsonObject manifests{{u"101"_s, u"42"_s}};
+    if (force)
+        manifests.insert(u"300"_s, u"77"_s);
+    QCOMPARE(marker.value(u"manifests"_s).toObject(), manifests);
+    QVERIFY(!marker.contains(u"onlineFix"_s));
+    if (executable) {
+        QCOMPARE(marker.value(u"launchOptions"_s).toArray(), (QJsonArray{QJsonObject{
+            {u"id"_s, u"0"_s}, {u"title"_s, u"Game (--mode test)"_s},
+            {u"path"_s, install.filePath(u"bin/Game.exe"_s)},
+            {u"workingDirectory"_s, install.filePath(u"bin"_s)},
+            {u"arguments"_s, QJsonArray{u"--mode"_s, u"test"_s}}, {u"type"_s, u"default"_s},
+            {u"isDefault"_s, true}}}));
+    } else {
+        QVERIFY(!marker.contains(u"launchOptions"_s));
+    }
+}
+
+void PluginTests::ownedDownloadValidation_data()
+{
+    QTest::addColumn<QString>("magnet");
+    QTest::addColumn<QString>("entry");
+    QTest::addColumn<QString>("error");
+    QTest::newRow("missing") << u" "_s << u"other-100"_s << u"Missing Steam App ID"_s;
+    QTest::newRow("zero") << u"steam://app/0"_s << u"steam-100"_s
+                         << u"Steam App ID is not a valid number"_s;
+    QTest::newRow("outside-uint32") << u"steam-4294967296"_s << QString()
+                                   << u"Steam App ID is not a valid number"_s;
+    QTest::newRow("invalid-magnet-does-not-fall-back") << u"junk"_s << u"steam-100"_s
+                                                     << u"Steam App ID is not a valid number"_s;
+}
+
+void PluginTests::ownedDownloadValidation()
+{
+    QFETCH(QString, magnet);
+    QFETCH(QString, entry);
+    QFETCH(QString, error);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    int calls = 0;
+    SteamidraPlugin plugin(temp.path(), [&](const auto&...) {
+        ++calls;
+        return InstallPipelineResult{};
+    }, QDir(temp.path()).filePath(u"settings.json"_s));
+    arachnel::core::InstallContext context;
+    context.magnetUri = magnet;
+    context.entryId = entry;
+    const auto result = plugin.startOwnedDownload(context, [&](const auto&) { ++calls; });
+    QVERIFY(!result.success);
+    QCOMPARE(result.error, error);
+    QVERIFY(result.installPath.isEmpty());
+    QCOMPARE(calls, 0);
+    QVERIFY(!QDir(temp.path()).exists(u"settings.json"_s));
+}
+
+void PluginTests::ownedDownloadResult_data()
+{
+    QTest::addColumn<QString>("mode");
+    QTest::addColumn<bool>("force");
+    QTest::addColumn<bool>("pipeOk");
+    QTest::addColumn<QString>("pipeError");
+    QTest::addColumn<QString>("error");
+    QTest::newRow("update-result-path") << u"UPDATE"_s << true << true << QString() << QString();
+    QTest::newRow("force-falls-back-to-target") << u"FoRcE"_s << true << true << QString() << QString();
+    QTest::newRow("mode-is-not-trimmed") << u" update "_s << false << true << QString() << QString();
+    QTest::newRow("missing-result-and-target") << u"install"_s << false << true << QString()
+                                               << u"Install path is empty"_s;
+    QTest::newRow("explicit-failure") << u"install"_s << false << false << u"Transfer failed"_s
+                                     << u"Transfer failed"_s;
+    QTest::newRow("generic-failure") << u"install"_s << false << false << QString() << u"Install failed"_s;
+    QTest::newRow("cancel-overrides-pipeline-error") << u"cancel"_s << false << false
+                                                     << u"Transfer failed"_s << u"Cancelled"_s;
+    QTest::newRow("cancel-ignored-during-cleanup") << u"cleanup"_s << false << true << QString() << QString();
+}
+
+void PluginTests::ownedDownloadResult()
+{
+    QFETCH(QString, mode);
+    QFETCH(bool, force);
+    QFETCH(bool, pipeOk);
+    QFETCH(QString, pipeError);
+    QFETCH(QString, error);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(writeFile(root, u"settings.json"_s, R"({"depotOs":"linux","includeDlc":true})"));
+    const bool useEntry = mode == u"FoRcE"_s;
+    const bool cancel = mode == u"cancel"_s;
+    const bool cleanup = mode == u"cleanup"_s;
+    const bool pipePath = mode == u"UPDATE"_s;
+    const QString target = error == u"Install path is empty"_s ? QString() : root.filePath(u"target/game"_s);
+    const QString output = root.filePath(u"result"_s);
+    const QString job = u"job"_s;
+    QVector<arachnel::core::OwnedDownloadProgress> progress;
+    const SteamidraPlugin* running = nullptr;
+    int calls = 0;
+    SteamidraPlugin plugin(temp.path(),
+        [&](const QString& pluginRoot, const QString& app, const QString& title, const QString& path,
+            const PluginSettings& settings, bool forced, const QStringList& addons, const auto&,
+            const auto& cancelled, depotkit_control* ctrl, const auto& beginCleanup) {
+        ++calls;
+        const bool startedClean = !cancelled() && ctrl && !depotkit_is_cancelled(ctrl);
+        const bool enteredCleanup = cleanup && beginCleanup();
+        if (cancel || cleanup)
+            running->cancelOwnedDownload(job);
+        if (pluginRoot != temp.path() || app != (useEntry ? u"4294967295"_s : u"00100"_s)
+            || title != u" Title "_s || path != target || settings.depotOs != u"linux"_s
+            || !settings.includeDlc || forced != force || addons != QStringList{u"steam-700"_s, u"700"_s}
+            || !startedClean || progress.size() != calls || enteredCleanup != cleanup
+            || cancelled() != cancel || bool(depotkit_is_cancelled(ctrl)) != cancel
+            || (cancel && beginCleanup()))
+            return InstallPipelineResult{.error = u"Unexpected pipeline call"_s};
+        return InstallPipelineResult{.ok = pipeOk, .error = pipeError,
+                                     .installPath = pipePath ? output : QString()};
+    }, root.filePath(u"settings.json"_s));
+    running = &plugin;
+    arachnel::core::InstallContext context;
+    context.jobId = job;
+    context.entryId = useEntry ? u"steam- 4294967295 "_s : u"steam-42"_s;
+    context.magnetUri = useEntry ? u"steam://app/ "_s : u" steam://app/ steam- 00100 "_s;
+    context.title = u" Title "_s;
+    context.installMode = mode;
+    context.targetPath = u" "_s + QString(target).replace(u'/', u'\\') + u" "_s;
+    context.selectedAddonIds = {u" steam-700 "_s, u" "_s, u" 700 "_s};
+    plugin.cancelOwnedDownload(job); // A new run clears a stale cancellation for the same job.
+    // Run twice with the same job ID to exercise teardown of cancellation/cleanup state.
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        const auto result = plugin.startOwnedDownload(context, [&](const auto& p) { progress.append(p); });
+        QCOMPARE(calls, attempt);
+        QCOMPARE(progress.size(), attempt);
+        QCOMPARE(progress.last().percent, 0);
+        QCOMPARE(progress.last().status, u"downloading"_s);
+        QCOMPARE(progress.last().detail, u"Downloading from Steam CDN..."_s);
+        QCOMPARE(result.error, error);
+        QCOMPARE(result.success, error.isEmpty());
+        QCOMPARE(result.installPath, error.isEmpty() ? (pipePath ? output : target) : QString());
+    }
 }
 
 void PluginTests::collectLaunchMetadata()

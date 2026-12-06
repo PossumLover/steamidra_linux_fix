@@ -1,7 +1,7 @@
 #include "install_pipeline_internal.h"
 
 #include "online_fix_embed.h"
-#include "steam_launch.h"
+#include "steam_launch_internal.h"
 #include "zip_local.h"
 
 #include <depotkit.h>
@@ -204,7 +204,8 @@ QString extractLuaFromBytes(const QByteArray& raw, const QString& staging)
 }
 
 QString fetchLua(const QString& appid, const PluginSettings& settings, const QString& staging,
-                 const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress)
+                 const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
+                 const SteamInfoGet& get)
 {
     const QString relay = settings.relayBaseUrl.trimmed();
     if (relay.isEmpty())
@@ -220,8 +221,8 @@ QString fetchLua(const QString& appid, const PluginSettings& settings, const QSt
     {
         QString err;
         const QByteArray raw =
-            httpGet(QStringLiteral("%1/v1/download/%2?file_type=lua").arg(relay, appid), 120000,
-                    headers, &err);
+            get(QStringLiteral("%1/v1/download/%2?file_type=lua").arg(relay, appid), 120000,
+                headers, &err);
         if (raw.isEmpty()) {
             errors.append(QStringLiteral("relay lua: %1").arg(err));
         } else {
@@ -243,8 +244,8 @@ QString fetchLua(const QString& appid, const PluginSettings& settings, const QSt
     {
         QString err;
         const QByteArray raw =
-            httpGet(QStringLiteral("%1/v1/download/%2?file_type=manifest").arg(relay, appid),
-                    120000, headers, &err);
+            get(QStringLiteral("%1/v1/download/%2?file_type=manifest").arg(relay, appid),
+                120000, headers, &err);
         if (raw.isEmpty()) {
             errors.append(QStringLiteral("relay manifest: %1").arg(err));
         } else {
@@ -293,6 +294,52 @@ void adoptStagingManifests(const QString& staging, LuaParsed& parsed)
     }
 }
 
+QHash<QString, QString> readDepotMetadata(const QString& appid, LuaParsed& parsed,
+                                         const SteamInfoGet& get)
+{
+    QHash<QString, QString> depotToDlc;
+    QString err;
+    const QByteArray raw = get(
+        QStringLiteral("https://api.steamcmd.net/v1/info/%1").arg(appid), 45000, {}, &err);
+    if (raw.isEmpty())
+        return depotToDlc;
+
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    const QJsonObject app = root.value(QStringLiteral("data")).toObject().value(appid).toObject();
+    const QJsonObject depots = app.value(QStringLiteral("depots")).toObject();
+    for (auto it = depots.begin(); it != depots.end(); ++it) {
+        if (it.key().isEmpty() || !it.key().at(0).isDigit() || !it.value().isObject())
+            continue;
+        const QJsonObject depot = it.value().toObject();
+        const QString oslist = depot.value(QStringLiteral("config")).toObject()
+                                   .value(QStringLiteral("oslist")).toString().trimmed().toLower();
+        if (!oslist.isEmpty())
+            parsed.depotOsList.insert(it.key(), oslist);
+        const QString dlcId = depot.value(QStringLiteral("dlcappid")).toVariant().toString().trimmed();
+        if (!dlcId.isEmpty() && dlcId != QStringLiteral("0"))
+            depotToDlc.insert(it.key(), dlcId);
+    }
+    return depotToDlc;
+}
+
+bool keepPrimaryDepot(const QString& depotId, const QString& appid,
+                      const QHash<QString, QString>& depotToDlc, const QSet<QString>& selectedDlc)
+{
+    const QString dlcId = depotToDlc.value(depotId);
+    if (!dlcId.isEmpty())
+        return selectedDlc.contains(dlcId);
+
+    // Without a steamcmd mapping, use the base game's ID band: far depots can be DLC
+    // (Isaac 3353471). An explicit selection can also match an unmapped depot by ID.
+    bool okApp = false;
+    bool okDepot = false;
+    const qint64 app = appid.toLongLong(&okApp);
+    const qint64 depot = depotId.toLongLong(&okDepot);
+    if (!okApp || !okDepot)
+        return selectedDlc.isEmpty() || selectedDlc.contains(depotId);
+    return (depot >= app && depot < app + 100) || selectedDlc.contains(depotId);
+}
+
 } // namespace
 
 void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAllDlc,
@@ -301,77 +348,14 @@ void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAl
     QMap<QString, QString> depots = parsed.depots;
     // App unlock key is not a content depot - downloading it needs no local manifest and fails.
     depots.remove(appid);
-
-    QHash<QString, QString> depotToDlc;
-    QString err;
-    const QByteArray raw = get(
-        QStringLiteral("https://api.steamcmd.net/v1/info/%1").arg(appid), 45000, {}, &err);
-    if (!raw.isEmpty()) {
-        const QJsonObject root = QJsonDocument::fromJson(raw).object();
-        const QJsonObject app =
-            root.value(QStringLiteral("data")).toObject().value(appid).toObject();
-        const QJsonObject depotsObj = app.value(QStringLiteral("depots")).toObject();
-        for (auto it = depotsObj.begin(); it != depotsObj.end(); ++it) {
-            if (it.key().isEmpty() || !it.key().at(0).isDigit() || !it.value().isObject())
-                continue;
-            const QString oslist = it.value()
-                                       .toObject()
-                                       .value(QStringLiteral("config"))
-                                       .toObject()
-                                       .value(QStringLiteral("oslist"))
-                                       .toString()
-                                       .trimmed()
-                                       .toLower();
-            if (!oslist.isEmpty())
-                parsed.depotOsList.insert(it.key(), oslist);
-            const QJsonValue dlcVal = it.value().toObject().value(QStringLiteral("dlcappid"));
-            const QString dlcId = dlcVal.toVariant().toString().trimmed();
-            if (dlcId.isEmpty() || dlcId == QStringLiteral("0"))
-                continue;
-            depotToDlc.insert(it.key(), dlcId);
-        }
-    }
-
-    auto keepDepot = [&](const QString& depotId) -> bool {
-        const QString dlcId = depotToDlc.value(depotId);
-        if (!dlcId.isEmpty())
-            return includeAllDlc || selectedDlcAppIds.contains(dlcId);
-        if (includeAllDlc || selectedDlcAppIds.isEmpty()) {
-            // No steamcmd map: drop far depots when selection is empty (Isaac 3353471).
-            if (!includeAllDlc && selectedDlcAppIds.isEmpty()) {
-                bool okApp = false;
-                bool okDepot = false;
-                const qint64 app = appid.toLongLong(&okApp);
-                const qint64 depot = depotId.toLongLong(&okDepot);
-                if (okApp && okDepot && !(depot >= app && depot < app + 100))
-                    return false;
-            }
-            return true;
-        }
-        // Selection set: keep unmapped base-band depots only.
-        bool okApp = false;
-        bool okDepot = false;
-        const qint64 app = appid.toLongLong(&okApp);
-        const qint64 depot = depotId.toLongLong(&okDepot);
-        if (okApp && okDepot && depot >= app && depot < app + 100)
-            return true;
-        return selectedDlcAppIds.contains(depotId);
-    };
-
+    const auto depotToDlc = readDepotMetadata(appid, parsed, get);
     parsed.manifests.remove(appid);
     if (!includeAllDlc) {
-        QMap<QString, QString> keep;
-        for (auto it = depots.begin(); it != depots.end(); ++it) {
-            if (keepDepot(it.key()))
-                keep.insert(it.key(), it.value());
-        }
-        depots = keep;
-        QMap<QString, QString> manifests;
-        for (auto it = parsed.manifests.begin(); it != parsed.manifests.end(); ++it) {
-            if (keepDepot(it.key()))
-                manifests.insert(it.key(), it.value());
-        }
-        parsed.manifests = manifests;
+        const auto dropDepot = [&](const QMap<QString, QString>::iterator& it) {
+            return !keepPrimaryDepot(it.key(), appid, depotToDlc, selectedDlcAppIds);
+        };
+        depots.removeIf(dropDepot);
+        parsed.manifests.removeIf(dropDepot);
     }
 
     if (depots.isEmpty()) {
@@ -1894,6 +1878,149 @@ bool installAddonZip(const QString& zipPath, const QString& destPath, QString* e
     return true;
 }
 
+namespace {
+
+QStringList trimmedAddonIds(const QStringList& selectedAddonIds)
+{
+    QStringList addons;
+    addons.reserve(selectedAddonIds.size());
+    for (const QString& rawId : selectedAddonIds) {
+        const QString id = rawId.trimmed();
+        if (!id.isEmpty())
+            addons.append(id);
+    }
+    return addons;
+}
+
+QString installDestination(const QString& targetPath, const PluginSettings& settings,
+                           const QString& appid, const QString& title)
+{
+    const QString installdir = sanitizeInstallDir(title, appid);
+    QString path = targetPath.trimmed();
+    path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    if (!path.isEmpty())
+        return path;
+    if (!settings.libraryFolder.isEmpty())
+        return settings.libraryFolder + QLatin1Char('/') + installdir;
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+                         + QStringLiteral("/ArachnelGames");
+    return base + QStringLiteral("/%1-%2").arg(appid, installdir);
+}
+
+void writeSteamPluginLua(const QString& steam, const QString& appid, const QString& lua)
+{
+    if (steam.isEmpty())
+        return;
+    QDir().mkpath(steam + QStringLiteral("/config/stplug-in"));
+    QFile luaOut(steam + QStringLiteral("/config/stplug-in/%1.lua").arg(appid));
+    if (luaOut.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        luaOut.write(lua.toUtf8());
+}
+
+QString installDepotOs(const PluginSettings& settings)
+{
+    const QString depotOs = settings.depotOs.trimmed();
+    if (depotOs.isEmpty() || depotOs.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("windows");
+    return depotOs;
+}
+
+void reconcileDownloadedFiles(const QString& installPath, const QJsonObject& inventory,
+                              const std::function<bool()>& shouldCancel, depotkit_control* ctrl,
+                              const std::function<bool()>& beginCleanup)
+{
+    const auto checkCancelled = [&]() {
+        if ((shouldCancel && shouldCancel()) || (ctrl && depotkit_is_cancelled(ctrl)))
+            throw std::runtime_error("Cancelled");
+    };
+    checkCancelled();
+    if (!inventory.isEmpty())
+        reconcileInventory(installPath, inventory, checkCancelled, beginCleanup);
+    checkCancelled();
+}
+
+OnlineFixResult embedInstallOnlineFix(
+    const QString& installPath, const QString& appid, const QString& pluginRoot,
+    const PluginSettings& settings, bool downloadAllDlc,
+    const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress)
+{
+    const QJsonObject settingsJson{{QStringLiteral("autoEmbedOnlineFix"), settings.autoEmbedOnlineFix},
+                                   {QStringLiteral("onlineFixSourceDir"), settings.onlineFixSourceDir},
+                                   {QStringLiteral("hasWorkshop"), true},
+                                   {QStringLiteral("unlockAllDlc"), downloadAllDlc}};
+    const OnlineFixResult fix = embedOnlineFix(installPath, appid, pluginRoot, settingsJson, false);
+    if (!fix.ok && !fix.error.isEmpty()) {
+        emitProgress(onProgress, 95, QStringLiteral("Online-Fix: %1").arg(fix.error),
+                     QStringLiteral("warning"));
+    }
+    return fix;
+}
+
+QJsonObject installLaunchPayload(const ResolvedLaunchExe& resolved, const QString& appid)
+{
+    if (resolved.path.isEmpty()) {
+        return {{QStringLiteral("type"), QStringLiteral("steam")},
+                {QStringLiteral("uri"), QStringLiteral("steam://rungameid/%1").arg(appid)}};
+    }
+    QJsonObject launch{{QStringLiteral("type"), QStringLiteral("exe")},
+                       {QStringLiteral("path"), resolved.path},
+                       {QStringLiteral("source"), resolved.source}};
+    if (!resolved.workingDirectory.isEmpty())
+        launch.insert(QStringLiteral("workingDirectory"), resolved.workingDirectory);
+    if (!resolved.arguments.isEmpty())
+        launch.insert(QStringLiteral("arguments"), QJsonArray::fromStringList(resolved.arguments));
+    return launch;
+}
+
+void writeInstallMarker(const QString& installPath, const QString& appid, const QJsonObject& launch,
+                        const QVector<SteamLaunchOption>& options, const QSet<QString>& selectedDlc,
+                        const QMap<QString, QString>& manifests, const OnlineFixResult& fix,
+                        QJsonObject& onlineFix)
+{
+    QFile marker(installPath + QStringLiteral("/.arachnel-steamidra"));
+    QJsonObject payload{{QStringLiteral("appid"), appid},
+                        {QStringLiteral("mode"), QStringLiteral("depotkit")},
+                        {QStringLiteral("launch"), launch}};
+    if (!options.isEmpty()) {
+        QJsonArray rows;
+        for (const auto& opt : options) {
+            rows.append(QJsonObject{{QStringLiteral("id"), opt.id},
+                                    {QStringLiteral("title"), opt.title},
+                                    {QStringLiteral("path"), opt.path},
+                                    {QStringLiteral("workingDirectory"), opt.workingDirectory},
+                                    {QStringLiteral("arguments"), QJsonArray::fromStringList(opt.arguments)},
+                                    {QStringLiteral("type"), opt.type},
+                                    {QStringLiteral("isDefault"), opt.isDefault}});
+        }
+        payload.insert(QStringLiteral("launchOptions"), rows);
+    }
+    QJsonArray selectedDlcArr;
+    for (const QString& id : selectedDlc)
+        selectedDlcArr.append(id);
+    payload.insert(QStringLiteral("selectedDlc"), selectedDlcArr);
+    QJsonObject manifestsObj;
+    for (auto it = manifests.begin(); it != manifests.end(); ++it)
+        manifestsObj.insert(it.key(), it.value());
+    if (!manifestsObj.isEmpty())
+        payload.insert(QStringLiteral("manifests"), manifestsObj);
+    if (fix.embedded) {
+        const QJsonObject of{{QStringLiteral("embedded"), true},
+                             {QStringLiteral("epic"), fix.epic},
+                             {QStringLiteral("targets"), QJsonArray::fromStringList(fix.targets)}};
+        payload.insert(QStringLiteral("onlineFix"), of);
+        onlineFix = of;
+    }
+    // The game files are in place either way, so a failed write does not fail the install;
+    // launch falls back to resolving the executable again. Say so in the log.
+    const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Indented);
+    if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate) || marker.write(bytes) != bytes.size()
+        || !marker.flush())
+        qWarning().noquote() << "[steamidra] cannot write install marker" << marker.fileName()
+                             << marker.errorString();
+}
+
+} // namespace
+
 InstallPipelineResult runInstallPipeline(
     const QString& pluginRoot, const QString& appid, const QString& title, const QString& targetPath,
     const PluginSettings& settings, bool force, const QStringList& selectedAddonIds,
@@ -1901,34 +2028,27 @@ InstallPipelineResult runInstallPipeline(
     const std::function<bool()>& shouldCancel, depotkit_control* downloadCtrl,
     const std::function<bool()>& beginCleanup)
 {
+    return runInstallPipeline(pluginRoot, appid, title, targetPath, settings, force, selectedAddonIds,
+                              onProgress, shouldCancel, downloadCtrl, beginCleanup,
+                              {httpGet, httpGetJsonBytes, depotkit_download});
+}
+
+InstallPipelineResult runInstallPipeline(
+    const QString& pluginRoot, const QString& appid, const QString& title, const QString& targetPath,
+    const PluginSettings& settings, bool force, const QStringList& selectedAddonIds,
+    const std::function<void(const arachnel::core::OwnedDownloadProgress&)>& onProgress,
+    const std::function<bool()>& shouldCancel, depotkit_control* downloadCtrl,
+    const std::function<bool()>& beginCleanup, const InstallPipelineServices& services)
+{
     InstallPipelineResult result;
     try {
         const QString app = appid.trimmed();
         if (app.isEmpty())
             throw std::runtime_error("Missing Steam App ID");
-        QStringList addons;
-        addons.reserve(selectedAddonIds.size());
-        for (const QString& rawId : selectedAddonIds) {
-            const QString id = rawId.trimmed();
-            if (!id.isEmpty())
-                addons.append(id);
-        }
+        const QStringList addons = trimmedAddonIds(selectedAddonIds);
 
         const QString steam = findSteamPath(settings);
-        const QString installdir = sanitizeInstallDir(title, app);
-        QString installPath = targetPath.trimmed();
-        installPath.replace(QLatin1Char('\\'), QLatin1Char('/'));
-        if (installPath.isEmpty()) {
-            if (!settings.libraryFolder.isEmpty())
-                installPath = settings.libraryFolder + QLatin1Char('/') + installdir;
-            else {
-                const QString base =
-                    QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
-                    + QStringLiteral("/ArachnelGames");
-                installPath = base + QStringLiteral("/%1-%2").arg(app, installdir);
-            }
-        }
-
+        const QString installPath = installDestination(targetPath, settings, app, title);
         ensureInjectBestEffort(steam, pluginRoot);
 
         QTemporaryDir staging;
@@ -1936,7 +2056,7 @@ InstallPipelineResult runInstallPipeline(
             throw std::runtime_error("Cannot create staging directory");
 
         emitProgress(onProgress, 0, QStringLiteral("Getting game info…"));
-        const QString lua = fetchLua(app, settings, staging.path(), onProgress);
+        const QString lua = fetchLua(app, settings, staging.path(), onProgress, services.relayGet);
         LuaParsed parsed = parseLua(lua);
         // Local *.manifest from Ryuu are required: anonymous Steam returns 401 without
         // -manifestfile. Staging filenames override any lua setManifestid pins.
@@ -1947,13 +2067,8 @@ InstallPipelineResult runInstallPipeline(
         // steamcmd payload has no dlcappid rows, so steam-1620250 cannot be mapped and
         // this branch is what actually starts the DLC download.
         const bool downloadAllDlc = settings.includeDlc || !selectedDlc.isEmpty();
-        filterPrimaryDepots(app, parsed, downloadAllDlc, selectedDlc);
-        if (!steam.isEmpty()) {
-            QDir().mkpath(steam + QStringLiteral("/config/stplug-in"));
-            QFile luaOut(steam + QStringLiteral("/config/stplug-in/%1.lua").arg(app));
-            if (luaOut.open(QIODevice::WriteOnly | QIODevice::Truncate))
-                luaOut.write(lua.toUtf8());
-        }
+        filterPrimaryDepots(app, parsed, downloadAllDlc, selectedDlc, services.steamInfoGet);
+        writeSteamPluginLua(steam, app, lua);
 
         qInfo().noquote() << "[steamidra] depots" << parsed.depots.keys().join(QLatin1Char(','))
                           << "selectedDlc" << selectedDlc.values().join(QLatin1Char(','))
@@ -1961,92 +2076,22 @@ InstallPipelineResult runInstallPipeline(
 
         emitProgress(onProgress, 1,
                      force ? QStringLiteral("Updating…") : QStringLiteral("Downloading..."));
-        QString depotOs = settings.depotOs.trimmed();
-        if (depotOs.isEmpty() || depotOs.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0)
-            depotOs = QStringLiteral("windows");
+        const QString depotOs = installDepotOs(settings);
         QDir().mkpath(installPath);
         const auto mutex = installMutex(installPath);
         QMutexLocker installLock(mutex.data());
         const QJsonObject inventory =
             runDepotkit(app, parsed, installPath, staging.path(), depotOs, force, onProgress,
-                        shouldCancel, downloadCtrl);
-        const auto checkCancelled = [&]() {
-            if ((shouldCancel && shouldCancel())
-                || (downloadCtrl && depotkit_is_cancelled(downloadCtrl)))
-                throw std::runtime_error("Cancelled");
-        };
-        checkCancelled();
-        if (!inventory.isEmpty())
-            reconcileInventory(installPath, inventory, checkCancelled, beginCleanup);
-        checkCancelled();
+                        shouldCancel, downloadCtrl, services.download);
+        reconcileDownloadedFiles(installPath, inventory, shouldCancel, downloadCtrl, beginCleanup);
 
-        QJsonObject settingsJson;
-        settingsJson.insert(QStringLiteral("autoEmbedOnlineFix"), settings.autoEmbedOnlineFix);
-        settingsJson.insert(QStringLiteral("onlineFixSourceDir"), settings.onlineFixSourceDir);
-        settingsJson.insert(QStringLiteral("hasWorkshop"), true);
-        settingsJson.insert(QStringLiteral("unlockAllDlc"), downloadAllDlc);
         const OnlineFixResult fix =
-            embedOnlineFix(installPath, app, pluginRoot, settingsJson, false);
-        if (!fix.ok && !fix.error.isEmpty()) {
-            emitProgress(onProgress, 95,
-                         QStringLiteral("Online-Fix: %1").arg(fix.error),
-                         QStringLiteral("warning"));
-        }
-
-        const ResolvedLaunchExe resolved = resolveInstallLaunch(installPath, app);
-        const QVector<SteamLaunchOption> allOptions = collectLaunchOptions(installPath, app);
-        QJsonObject launch;
-        if (!resolved.path.isEmpty()) {
-            launch.insert(QStringLiteral("type"), QStringLiteral("exe"));
-            launch.insert(QStringLiteral("path"), resolved.path);
-            if (!resolved.workingDirectory.isEmpty())
-                launch.insert(QStringLiteral("workingDirectory"), resolved.workingDirectory);
-            if (!resolved.arguments.isEmpty())
-                launch.insert(QStringLiteral("arguments"),
-                              QJsonArray::fromStringList(resolved.arguments));
-            launch.insert(QStringLiteral("source"), resolved.source);
-        } else {
-            launch.insert(QStringLiteral("type"), QStringLiteral("steam"));
-            launch.insert(QStringLiteral("uri"), QStringLiteral("steam://rungameid/%1").arg(app));
-        }
-        QFile marker(installPath + QStringLiteral("/.arachnel-steamidra"));
-        QJsonObject payload{{QStringLiteral("appid"), app},
-                            {QStringLiteral("mode"), QStringLiteral("depotkit")},
-                            {QStringLiteral("launch"), launch}};
-        if (!allOptions.isEmpty()) {
-            QJsonArray optionsArr;
-            for (const auto& opt : allOptions) {
-                QJsonObject o;
-                o.insert(QStringLiteral("id"), opt.id);
-                o.insert(QStringLiteral("title"), opt.title);
-                o.insert(QStringLiteral("path"), opt.path);
-                o.insert(QStringLiteral("workingDirectory"), opt.workingDirectory);
-                o.insert(QStringLiteral("arguments"), QJsonArray::fromStringList(opt.arguments));
-                o.insert(QStringLiteral("type"), opt.type);
-                o.insert(QStringLiteral("isDefault"), opt.isDefault);
-                optionsArr.append(o);
-            }
-            payload.insert(QStringLiteral("launchOptions"), optionsArr);
-        }
-        QJsonArray selectedDlcArr;
-        for (const QString& id : selectedDlc)
-            selectedDlcArr.append(id);
-        payload.insert(QStringLiteral("selectedDlc"), selectedDlcArr);
-        QJsonObject manifestsObj;
-        for (auto it = parsed.manifests.begin(); it != parsed.manifests.end(); ++it)
-            manifestsObj.insert(it.key(), it.value());
-        if (!manifestsObj.isEmpty())
-            payload.insert(QStringLiteral("manifests"), manifestsObj);
-        if (fix.embedded) {
-            QJsonObject of;
-            of.insert(QStringLiteral("embedded"), true);
-            of.insert(QStringLiteral("epic"), fix.epic);
-            of.insert(QStringLiteral("targets"), QJsonArray::fromStringList(fix.targets));
-            payload.insert(QStringLiteral("onlineFix"), of);
-            result.onlineFix = of;
-        }
-        if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+            embedInstallOnlineFix(installPath, app, pluginRoot, settings, downloadAllDlc, onProgress);
+        const ResolvedLaunchExe resolved = resolveInstallLaunch(installPath, app, services.steamInfoGet);
+        const auto options = collectLaunchOptions(installPath, app, services.steamInfoGet);
+        const QJsonObject launch = installLaunchPayload(resolved, app);
+        writeInstallMarker(installPath, app, launch, options, selectedDlc, parsed.manifests, fix,
+                           result.onlineFix);
 
         qInfo().noquote() << "[steamidra] installed" << app << "force" << force
                           << "manifests" << parsed.manifests.keys().join(QLatin1Char(','));

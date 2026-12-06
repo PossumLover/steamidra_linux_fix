@@ -210,12 +210,18 @@ ResolvedLaunchExe launchFromSteamApp(const QString& installPath, const QJsonObje
 
 ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString& appid)
 {
+    return resolveInstallLaunch(installPath, appid, httpGetJsonBytes);
+}
+
+ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString& appid,
+                                       const SteamInfoGet& get)
+{
     ResolvedLaunchExe out;
     if (installPath.isEmpty() || !QDir(installPath).exists())
         return out;
 
     if (!appid.trimmed().isEmpty()) {
-        out = launchFromSteamApp(installPath, fetchSteamcmdApp(appid));
+        out = launchFromSteamApp(installPath, fetchSteamcmdApp(appid, get));
         if (!out.path.isEmpty())
             return out;
     }

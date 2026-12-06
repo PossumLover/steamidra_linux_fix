@@ -29,6 +29,8 @@ InstallPipelineResult runInstallPipeline(
     const std::function<bool()>& shouldCancel, depotkit_control* downloadCtrl,
     const std::function<bool()>& beginCleanup);
 
+using InstallPipeline = std::function<decltype(runInstallPipeline)>;
+
 bool installAddonZip(const QString& zipPath, const QString& destPath, QString* errorOut);
 
 QString findSteamPath(const PluginSettings& settings);

@@ -5,6 +5,8 @@
 
 namespace steamidra {
 
+ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString& appid,
+                                       const SteamInfoGet& get);
 QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, const QString& appid,
                                                const SteamInfoGet& get);
 
