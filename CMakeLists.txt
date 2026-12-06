@@ -120,7 +120,6 @@ set(_TP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${_TP_OS}")
 arachnel_stage_plugin_bundle(steamidra_plugin steamidra "${_PLUGIN_BUNDLE_DIR}")
 
 add_custom_command(TARGET steamidra_plugin POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E rm -rf "${_PLUGIN_BUNDLE_DIR}/worker"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/config"
         "${_PLUGIN_BUNDLE_DIR}/config"

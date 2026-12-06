@@ -76,6 +76,7 @@ class PluginTests : public QObject {
 private slots:
     void otherOsCleanup();
     void otherOsStopsBeforeNextRemoval();
+    void otherOsBundleKeepsShippedAndProtected();
     void reconcileWritesAndMergesInventory();
     void reconcileRetriesChangedFile();
     void reconcileRejectsUnsafeInputs_data();
@@ -156,6 +157,35 @@ void PluginTests::otherOsStopsBeforeNextRemoval()
                                [] { throw std::runtime_error("Cancelled"); }),
         std::runtime_error);
     QVERIFY(root.exists(u"second"_s));
+}
+
+void PluginTests::otherOsBundleKeepsShippedAndProtected()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    // A shipped file, a protected one, and a listed file at another size stay, even in a bundle.
+    const QStringList kept{u"Mixed.app/Contents/shared.dat"_s, u"Mixed.app/Saved/user.sav"_s,
+                           u"Gone.app/Contents/user-made"_s};
+    for (const QString& path : kept)
+        QVERIFY(writeFile(root, path));
+    QVERIFY(writeFile(root, u"Mixed.app/Contents/old.dll"_s));
+    QVERIFY(writeFile(root, u"Mixed.app/Contents/MacOS/game"_s));
+    QVERIFY(writeFile(root, u"Plain/listed.bin"_s));
+    QVERIFY(writeFile(root, u"Plain/unlisted.bin"_s));
+    const QJsonArray files{dirEntry(u"Mixed.app"_s), dirEntry(u"Mixed.app/Contents"_s),
+                           fileEntry(u"Gone.app/Contents/user-made"_s, "other size"),
+                           dirEntry(u"Gone.app"_s), dirEntry(u"Plain"_s),
+                           fileEntry(u"Plain/listed.bin"_s)};
+    const QJsonArray depots{depot(u"101"_s, {fileEntry(u"mixed.app/contents/SHARED.dat"_s)})};
+    removeOtherOsLeftovers(root, files, depots, [] { return true; }, [] {});
+    for (const QString& path : kept)
+        QVERIFY2(root.exists(path), qPrintable(path));
+    QVERIFY(!root.exists(u"Mixed.app/Contents/old.dll"_s));
+    QVERIFY(!root.exists(u"Mixed.app/Contents/MacOS"_s));
+    QVERIFY(!root.exists(u"Plain/listed.bin"_s));
+    // Only a .app is emptied whole: another listed directory keeps unlisted files.
+    QVERIFY(root.exists(u"Plain/unlisted.bin"_s));
 }
 
 void PluginTests::reconcileWritesAndMergesInventory()

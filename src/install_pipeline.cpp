@@ -629,7 +629,7 @@ std::vector<DepotCandidate> matchDepotCandidates(const std::vector<DepotCandidat
     // that way: the Linux managed libraries overwrote the Windows ones, Mono took
     // the Unix code path under Proton, System.Random could not initialise, and the
     // game sat on its loading screen forever - on Windows hosts as well as Linux.
-    // Depots with no oslist are shared content and are kept, as the worker does.
+    // Depots with no oslist are shared content and are kept.
     std::vector<DepotCandidate> matched;
     for (const DepotCandidate& c : cands) {
         if (steamSaysOtherOs(parsed, c.depotId, wantOsName)) {
@@ -1175,16 +1175,6 @@ StalePathType staleFileStamp(const QDir& root, const QString& relativePath, Stal
     return StalePathType::Other;
 }
 
-/**
- * Remove what another OS's depot left in this install: files at paths only that depot
- * ships, then the directories it ships once they are empty (a macOS .app bundle).
- *
- * Unlike a stale file, the bytes are not checked against the manifest: the leftover is
- * usually from an older build of that depot, and no file the selected depots ship (or
- * that the user keeps under a protected path) is ever touched. Paths are compared
- * case-folded on every host, so a case-insensitive Linux mount cannot lose a shipped
- * file under another spelling.
- */
 /*
  * True for a steam_appid.txt whose directories are not protected. The plugin writes
  * that name only beside the Windows game's own files, so one inside another OS's .app
@@ -1198,49 +1188,65 @@ bool isUnprotectedAppIdFile(const QString& path)
            && !isProtectedInventoryPath(path.left(slash));
 }
 
-} // namespace
-
-void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
-                            const QJsonArray& depots, const std::function<bool()>& rootStillSafe,
-                            const std::function<void()>& checkCancelled)
-{
-    if (otherOsFiles.isEmpty())
-        return;
+/** What one other-OS cleanup may remove, collected before anything is touched. */
+struct OtherOsLeftovers {
     QSet<QString> shipped;
-    for (const QJsonValue& value : depots) {
-        for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray())
-            shipped.insert(entry.toObject().value(QStringLiteral("path")).toString().toCaseFolded());
-    }
-
     QStringList files;
     QStringList dirs;
     QSet<QString> seen;
     // A listed file is removed only at the size the other OS's depot gives it: a file of
     // the user's own at the same path stays.
     QHash<QString, qint64> listedSize;
+    // A bundle's own steam_appid.txt, allowed under a protected name (see below).
+    QSet<QString> bundleAppIdFiles;
+
+    bool isNew(const QString& path, bool protectedPath)
+    {
+        const QString key = path.toCaseFolded();
+        if (!isInventoryPath(path) || shipped.contains(key) || seen.contains(key) || protectedPath)
+            return false;
+        seen.insert(key);
+        return true;
+    }
+};
+
+QSet<QString> shippedPathKeys(const QJsonArray& depots)
+{
+    QSet<QString> shipped;
+    for (const QJsonValue& value : depots) {
+        for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray())
+            shipped.insert(entry.toObject().value(QStringLiteral("path")).toString().toCaseFolded());
+    }
+    return shipped;
+}
+
+void collectListedLeftovers(const QJsonArray& otherOsFiles, OtherOsLeftovers& leftovers)
+{
     for (const QJsonValue& value : otherOsFiles) {
         const QJsonObject entry = value.toObject();
         const QString path = entry.value(QStringLiteral("path")).toString();
-        const QString key = path.toCaseFolded();
-        if (!isInventoryPath(path) || shipped.contains(key) || seen.contains(key)
-            || isProtectedInventoryPath(path))
+        if (!leftovers.isNew(path, isProtectedInventoryPath(path)))
             continue;
-        seen.insert(key);
-        const bool dir = entry.value(QStringLiteral("dir")).toBool();
-        if (!dir)
-            listedSize.insert(path, entry.value(QStringLiteral("size")).toInteger(-1));
-        (dir ? dirs : files).append(path);
+        if (entry.value(QStringLiteral("dir")).toBool()) {
+            leftovers.dirs.append(path);
+        } else {
+            leftovers.listedSize.insert(path, entry.value(QStringLiteral("size")).toInteger(-1));
+            leftovers.files.append(path);
+        }
     }
-    if (files.isEmpty() && dirs.isEmpty())
-        return;
+}
 
-    // A macOS .app bundle only the other OS ships is that OS's program, whole. Files an
-    // older build put in it are not in today's manifest (Valheim kept three DLLs), and
-    // Sprout flags any .app it finds, so empty the bundle rather than just today's files.
-    // Every file still goes through the checks below.
-    int bundleBudget = 50000;
-    QSet<QString> bundleFiles;
-    for (const QString& dir : QStringList(dirs)) {
+/**
+ * A macOS .app bundle only the other OS ships is that OS's program, whole. Files an
+ * older build put in it are not in today's manifest (Valheim kept three DLLs), and
+ * Sprout flags any .app it finds, so empty the bundle rather than just today's files.
+ * Every file still goes through the removal checks.
+ */
+void collectBundleLeftovers(const QDir& root, OtherOsLeftovers& leftovers,
+                            const std::function<void()>& checkCancelled)
+{
+    int budget = 50000;
+    for (const QString& dir : QStringList(leftovers.dirs)) {
         if (!dir.endsWith(QStringLiteral(".app"), Qt::CaseInsensitive))
             continue;
         StaleFileStamp stamp;
@@ -1249,94 +1255,152 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
         QDirIterator it(root.filePath(dir), QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot
                                                 | QDir::Hidden | QDir::System | QDir::NoSymLinks,
                         QDirIterator::Subdirectories);
-        while (bundleBudget > 0 && it.hasNext()) {
+        while (budget > 0 && it.hasNext()) {
             checkCancelled();
-            --bundleBudget;
+            --budget;
             const QString path = root.relativeFilePath(it.next());
-            const QString key = path.toCaseFolded();
             const bool isDir = it.fileInfo().isDir();
             const bool appIdFile = !isDir && isUnprotectedAppIdFile(path);
-            if (!isInventoryPath(path) || shipped.contains(key) || seen.contains(key)
-                || (isProtectedInventoryPath(path) && !appIdFile))
+            if (!leftovers.isNew(path, isProtectedInventoryPath(path) && !appIdFile))
                 continue;
-            seen.insert(key);
             if (appIdFile)
-                bundleFiles.insert(key);
-            (isDir ? dirs : files).append(path);
+                leftovers.bundleAppIdFiles.insert(path.toCaseFolded());
+            (isDir ? leftovers.dirs : leftovers.files).append(path);
         }
     }
+}
 
 #if defined(Q_OS_WIN)
-    // A DOS short name or a junction can make another-OS path land on a shipped file.
-    bool missing = false;
-    QString resolvedRoot = QDir::fromNativeSeparators(resolvedWindowsPath(root.absolutePath(), missing));
-    if (resolvedRoot.isEmpty()) {
-        qWarning().noquote() << "[steamidra] cannot resolve install root for other-OS cleanup";
-        return;
-    }
-    if (!resolvedRoot.endsWith(QLatin1Char('/')))
-        resolvedRoot += QLatin1Char('/');
-    QSet<QString> shippedAliases;
-    for (const QJsonValue& value : depots) {
-        for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray()) {
-            checkCancelled();
-            const QString path = entry.toObject().value(QStringLiteral("path")).toString();
-            const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
-            if (resolved.isEmpty() && !missing) {
-                qWarning().noquote() << "[steamidra] cannot check shipped path aliases" << path;
-                return;
-            }
-            if (!resolved.isEmpty())
-                shippedAliases.insert(resolved.toCaseFolded());
+/** A DOS short name or a junction can make an other-OS path land on a shipped file. */
+class ShippedAliasGuard {
+public:
+    bool load(const QDir& root, const QJsonArray& depots, const std::function<void()>& checkCancelled)
+    {
+        bool missing = false;
+        m_root = QDir::fromNativeSeparators(resolvedWindowsPath(root.absolutePath(), missing));
+        if (m_root.isEmpty()) {
+            qWarning().noquote() << "[steamidra] cannot resolve install root for other-OS cleanup";
+            return false;
         }
+        if (!m_root.endsWith(QLatin1Char('/')))
+            m_root += QLatin1Char('/');
+        for (const QJsonValue& value : depots) {
+            for (const QJsonValue& entry : value.toObject().value(QStringLiteral("files")).toArray()) {
+                checkCancelled();
+                const QString path = entry.toObject().value(QStringLiteral("path")).toString();
+                const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
+                if (resolved.isEmpty() && !missing) {
+                    qWarning().noquote() << "[steamidra] cannot check shipped path aliases" << path;
+                    return false;
+                }
+                if (!resolved.isEmpty())
+                    m_aliases.insert(resolved.toCaseFolded());
+            }
+        }
+        return true;
     }
+
+    bool allows(const QString& absolutePath, bool bundleAppIdFile) const
+    {
+        bool missing = false;
+        const QString resolved = resolvedWindowsPath(absolutePath, missing);
+        const QString normalized = QDir::fromNativeSeparators(resolved);
+        const QString resolvedPath = normalized.mid(m_root.size());
+        if (resolved.isEmpty() || !normalized.startsWith(m_root, Qt::CaseInsensitive)
+            || m_aliases.contains(resolved.toCaseFolded()))
+            return false;
+        return !isProtectedInventoryPath(resolvedPath)
+               || (bundleAppIdFile && isUnprotectedAppIdFile(resolvedPath));
+    }
+
+private:
+    QString m_root;
+    QSet<QString> m_aliases;
+};
+#else
+/** Paths are compared as given: no short names or junctions to resolve. */
+class ShippedAliasGuard {
+public:
+    bool load(const QDir&, const QJsonArray&, const std::function<void()>&) { return true; }
+    bool allows(const QString&, bool) const { return true; }
+};
 #endif
 
-    for (const QString& path : files) {
+void removeLeftoverFile(const QDir& root, const QString& path, const OtherOsLeftovers& leftovers,
+                        const ShippedAliasGuard& aliases)
+{
+    StaleFileStamp stamp;
+    // Regular files only, reached through real directories (no links on the way).
+    if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
+        return;
+    if (const auto listed = leftovers.listedSize.constFind(path);
+        listed != leftovers.listedSize.cend() && listed.value() != stamp.size)
+        return;
+    const QString absolutePath = root.filePath(path);
+    if (!aliases.allows(absolutePath, leftovers.bundleAppIdFiles.contains(path.toCaseFolded())))
+        return;
+    QFile file(absolutePath);
+    if (file.remove())
+        qInfo().noquote() << "[steamidra] removed other-OS file" << absolutePath;
+    else
+        qWarning().noquote() << "[steamidra] cannot remove other-OS file" << absolutePath
+                             << file.errorString();
+}
+
+void removeLeftoverDir(const QDir& root, const QString& path)
+{
+    StaleFileStamp stamp;
+    if (staleFileStamp(root, path, stamp) != StalePathType::Directory)
+        return;
+    // rmdir only removes an empty directory: anything else in it stays.
+    if (root.rmdir(path))
+        qInfo().noquote() << "[steamidra] removed other-OS directory" << root.filePath(path);
+}
+
+} // namespace
+
+/**
+ * Remove what another OS's depot left in this install: files at paths only that depot
+ * ships, then the directories it ships once they are empty (a macOS .app bundle).
+ *
+ * Unlike a stale file, the bytes are not checked against the manifest: the leftover is
+ * usually from an older build of that depot, and no file the selected depots ship (or
+ * that the user keeps under a protected path) is ever touched. Paths are compared
+ * case-folded on every host, so a case-insensitive Linux mount cannot lose a shipped
+ * file under another spelling.
+ */
+void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
+                            const QJsonArray& depots, const std::function<bool()>& rootStillSafe,
+                            const std::function<void()>& checkCancelled)
+{
+    if (otherOsFiles.isEmpty())
+        return;
+    OtherOsLeftovers leftovers;
+    leftovers.shipped = shippedPathKeys(depots);
+    collectListedLeftovers(otherOsFiles, leftovers);
+    if (leftovers.files.isEmpty() && leftovers.dirs.isEmpty())
+        return;
+    collectBundleLeftovers(root, leftovers, checkCancelled);
+
+    ShippedAliasGuard aliases;
+    if (!aliases.load(root, depots, checkCancelled))
+        return;
+    for (const QString& path : std::as_const(leftovers.files)) {
         checkCancelled();
         if (!rootStillSafe())
             return;
-        const QString absolutePath = root.filePath(path);
-        StaleFileStamp stamp;
-        // Regular files only, reached through real directories (no links on the way).
-        if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
-            continue;
-        if (const auto listed = listedSize.constFind(path);
-            listed != listedSize.cend() && listed.value() != stamp.size)
-            continue;
-#if defined(Q_OS_WIN)
-        const QString resolved = resolvedWindowsPath(absolutePath, missing);
-        const QString normalized = QDir::fromNativeSeparators(resolved);
-        const QString resolvedPath = normalized.mid(resolvedRoot.size());
-        if (resolved.isEmpty() || !normalized.startsWith(resolvedRoot, Qt::CaseInsensitive)
-            || shippedAliases.contains(resolved.toCaseFolded())
-            || (isProtectedInventoryPath(resolvedPath)
-                && !(bundleFiles.contains(path.toCaseFolded())
-                     && isUnprotectedAppIdFile(resolvedPath))))
-            continue;
-#endif
-        QFile file(absolutePath);
-        if (file.remove())
-            qInfo().noquote() << "[steamidra] removed other-OS file" << absolutePath;
-        else
-            qWarning().noquote() << "[steamidra] cannot remove other-OS file" << absolutePath
-                                 << file.errorString();
+        removeLeftoverFile(root, path, leftovers, aliases);
     }
 
     // Deepest first, so a bundle's subdirectories empty out before the bundle itself.
-    std::sort(dirs.begin(), dirs.end(), [](const QString& a, const QString& b) {
+    std::sort(leftovers.dirs.begin(), leftovers.dirs.end(), [](const QString& a, const QString& b) {
         return a.count(QLatin1Char('/')) > b.count(QLatin1Char('/'));
     });
-    for (const QString& path : dirs) {
+    for (const QString& path : std::as_const(leftovers.dirs)) {
         checkCancelled();
         if (!rootStillSafe())
             return;
-        StaleFileStamp stamp;
-        if (staleFileStamp(root, path, stamp) != StalePathType::Directory)
-            continue;
-        // rmdir only removes an empty directory: anything else in it stays.
-        if (root.rmdir(path))
-            qInfo().noquote() << "[steamidra] removed other-OS directory" << root.filePath(path);
+        removeLeftoverDir(root, path);
     }
 }
 

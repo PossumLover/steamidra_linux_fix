@@ -2,7 +2,6 @@
  "src/catalog_sync.cpp::steamidra::skipJsonValue( const char * p , qsizetype n , qsizetype i)": 26,
  "src/catalog_sync.cpp::steamidra::syncManifestCatalog( const PluginSettings & settings , const QString & cachePath , bool force)": 27,
  "src/install_pipeline.cpp::steamidra::filterPrimaryDepots( const QString & appid , LuaParsed & parsed , bool includeAllDlc , const QSet<QString> & selectedDlcAppIds , const SteamInfoGet & get)": 33,
- "src/install_pipeline.cpp::steamidra::removeOtherOsLeftovers( const QDir & root , const QJsonArray & otherOsFiles , const QJsonArray & depots , const std :: function<bool()> & rootStillSafe , const std :: function<void()> & checkCancelled)": 51,
  "src/install_pipeline.cpp::steamidra::runInstallPipeline( const QString & pluginRoot , const QString & appid , const QString & title , const QString & targetPath , const PluginSettings & settings , bool force , const QStringList & selectedAddonIds , const std :: function<void(const arachnel::core::OwnedDownloadProgress&)> & onProgress , const std :: function<bool()> & shouldCancel , depotkit_control * downloadCtrl , const std :: function<bool()> & beginCleanup)": 31,
  "src/online_fix_embed.cpp::steamidra::embedOnlineFix( const QString & installPath , const QString & appid , const QString & pluginRoot , const QJsonObject & settingsJson , bool force)": 41,
  "src/online_fix_embed.cpp::steamidra::peHasExportName( const QString & path , const char * exportName)": 27,
