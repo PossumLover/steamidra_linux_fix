@@ -358,6 +358,7 @@ void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAl
         return selectedDlcAppIds.contains(depotId);
     };
 
+    parsed.manifests.remove(appid);
     if (!includeAllDlc) {
         QMap<QString, QString> keep;
         for (auto it = depots.begin(); it != depots.end(); ++it) {
@@ -367,19 +368,15 @@ void filterPrimaryDepots(const QString& appid, LuaParsed& parsed, bool includeAl
         depots = keep;
         QMap<QString, QString> manifests;
         for (auto it = parsed.manifests.begin(); it != parsed.manifests.end(); ++it) {
-            if (it.key() == appid)
-                continue;
             if (keepDepot(it.key()))
                 manifests.insert(it.key(), it.value());
         }
         parsed.manifests = manifests;
     }
 
-    if (depots.isEmpty() && !parsed.manifests.isEmpty()) {
-        for (auto it = parsed.manifests.begin(); it != parsed.manifests.end(); ++it) {
-            if (it.key() != appid)
-                depots.insert(it.key(), QString());
-        }
+    if (depots.isEmpty()) {
+        for (auto it = parsed.manifests.begin(); it != parsed.manifests.end(); ++it)
+            depots.insert(it.key(), QString());
     }
     parsed.depots = depots;
 }
@@ -1183,9 +1180,11 @@ StalePathType staleFileStamp(const QDir& root, const QString& relativePath, Stal
 bool isUnprotectedAppIdFile(const QString& path)
 {
     const qsizetype slash = path.lastIndexOf(QLatin1Char('/'));
+    // Ask about an ordinary file in the same directory: a protected directory such as
+    // Saved protects what is inside it, not itself.
     return slash > 0
            && path.mid(slash + 1).compare(QStringLiteral("steam_appid.txt"), Qt::CaseInsensitive) == 0
-           && !isProtectedInventoryPath(path.left(slash));
+           && !isProtectedInventoryPath(path.left(slash + 1) + QStringLiteral("file"));
 }
 
 /** What one other-OS cleanup may remove, collected before anything is touched. */
@@ -1194,9 +1193,9 @@ struct OtherOsLeftovers {
     QStringList files;
     QStringList dirs;
     QSet<QString> seen;
-    // A listed file is removed only at the size the other OS's depot gives it: a file of
-    // the user's own at the same path stays.
-    QHash<QString, qint64> listedSize;
+    // A listed file is removed only at a size another OS's depot gives it (two such
+    // depots can ship one path at different sizes): a file of the user's own stays.
+    QHash<QString, QSet<qint64>> listedSizes;
     // A bundle's own steam_appid.txt, allowed under a protected name (see below).
     QSet<QString> bundleAppIdFiles;
 
@@ -1225,12 +1224,19 @@ void collectListedLeftovers(const QJsonArray& otherOsFiles, OtherOsLeftovers& le
     for (const QJsonValue& value : otherOsFiles) {
         const QJsonObject entry = value.toObject();
         const QString path = entry.value(QStringLiteral("path")).toString();
+        const bool dir = entry.value(QStringLiteral("dir")).toBool();
+        const qint64 size = entry.value(QStringLiteral("size")).toInteger(-1);
+        if (const auto listed = leftovers.listedSizes.find(path.toCaseFolded());
+            !dir && listed != leftovers.listedSizes.end()) {
+            listed->insert(size);
+            continue;
+        }
         if (!leftovers.isNew(path, isProtectedInventoryPath(path)))
             continue;
-        if (entry.value(QStringLiteral("dir")).toBool()) {
+        if (dir) {
             leftovers.dirs.append(path);
         } else {
-            leftovers.listedSize.insert(path, entry.value(QStringLiteral("size")).toInteger(-1));
+            leftovers.listedSizes[path.toCaseFolded()].insert(size);
             leftovers.files.append(path);
         }
     }
@@ -1333,8 +1339,8 @@ void removeLeftoverFile(const QDir& root, const QString& path, const OtherOsLeft
     // Regular files only, reached through real directories (no links on the way).
     if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
         return;
-    if (const auto listed = leftovers.listedSize.constFind(path);
-        listed != leftovers.listedSize.cend() && listed.value() != stamp.size)
+    if (const auto listed = leftovers.listedSizes.constFind(path.toCaseFolded());
+        listed != leftovers.listedSizes.cend() && !listed->contains(stamp.size))
         return;
     const QString absolutePath = root.filePath(path);
     if (!aliases.allows(absolutePath, leftovers.bundleAppIdFiles.contains(path.toCaseFolded())))
@@ -1347,14 +1353,22 @@ void removeLeftoverFile(const QDir& root, const QString& path, const OtherOsLeft
                              << file.errorString();
 }
 
-void removeLeftoverDir(const QDir& root, const QString& path)
+void removeEmptyDir(const QDir& root, const QString& path, const char* what)
 {
     StaleFileStamp stamp;
     if (staleFileStamp(root, path, stamp) != StalePathType::Directory)
         return;
     // rmdir only removes an empty directory: anything else in it stays.
     if (root.rmdir(path))
-        qInfo().noquote() << "[steamidra] removed other-OS directory" << root.filePath(path);
+        qInfo().noquote() << "[steamidra] removed" << what << root.filePath(path);
+}
+
+/** Deepest first, so subdirectories empty out before their parents. */
+void sortDeepestFirst(QStringList& dirs)
+{
+    std::sort(dirs.begin(), dirs.end(), [](const QString& a, const QString& b) {
+        return a.count(QLatin1Char('/')) > b.count(QLatin1Char('/'));
+    });
 }
 
 } // namespace
@@ -1392,15 +1406,12 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
         removeLeftoverFile(root, path, leftovers, aliases);
     }
 
-    // Deepest first, so a bundle's subdirectories empty out before the bundle itself.
-    std::sort(leftovers.dirs.begin(), leftovers.dirs.end(), [](const QString& a, const QString& b) {
-        return a.count(QLatin1Char('/')) > b.count(QLatin1Char('/'));
-    });
+    sortDeepestFirst(leftovers.dirs);
     for (const QString& path : std::as_const(leftovers.dirs)) {
         checkCancelled();
         if (!rootStillSafe())
             return;
-        removeLeftoverDir(root, path);
+        removeEmptyDir(root, path, "other-OS directory");
     }
 }
 
@@ -1678,6 +1689,34 @@ void removePreparedStaleFiles(const QDir& root, const QVector<PreparedRemoval>& 
     }
 }
 
+/**
+ * Remove the directories only a dropped depot shipped, once they are empty. A directory
+ * that still holds anything (the user's files, a file kept for a retry) stays.
+ */
+void removeEmptyStaleDirs(const QDir& root, const StaleInventory& files,
+                          [[maybe_unused]] const InventoryAliases& aliases,
+                          const std::function<bool()>& rootStillSafe)
+{
+    QStringList dirs;
+    for (auto it = files.stale.constBegin(); it != files.stale.constEnd(); ++it) {
+        if (!files.disputed.contains(it.key()) && it.value().value(QStringLiteral("dir")).toBool())
+            dirs.append(it.value().value(QStringLiteral("path")).toString());
+    }
+    sortDeepestFirst(dirs);
+    for (const QString& path : std::as_const(dirs)) {
+        if (!rootStillSafe())
+            return;
+#if defined(Q_OS_WIN)
+        // A DOS short name can make a stale spelling land on a directory shipped today.
+        bool missing = false;
+        const QString resolved = resolvedWindowsPath(root.filePath(path), missing);
+        if (resolved.isEmpty() || aliases.current.contains(inventoryPathKey(resolved)))
+            continue;
+#endif
+        removeEmptyDir(root, path, "stale directory");
+    }
+}
+
 void writeReconciledInventory(const QString& markerPath, QJsonObject& inventory, QJsonArray& depots,
                               const QJsonArray& pending, const std::function<bool()>& rootStillSafe)
 {
@@ -1751,6 +1790,7 @@ void reconcileInventory(const QString& installPath, QJsonObject inventory,
         throw std::runtime_error("Cancelled");
 
     removePreparedStaleFiles(root, removals, rootStillSafe, pending);
+    removeEmptyStaleDirs(root, files, aliases, rootStillSafe);
     removeOtherOsLeftovers(root, otherOsFiles, depots, rootStillSafe, checkCancelled);
     writeReconciledInventory(markerPath, inventory, depots, pending, rootStillSafe);
 }

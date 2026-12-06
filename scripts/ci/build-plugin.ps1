@@ -37,7 +37,12 @@ $depotkitUrl = if ($env:DEPOTKIT_GIT_URL) { $env:DEPOTKIT_GIT_URL } else { "http
 $depotkitRef = if ($env:DEPOTKIT_REF) { $env:DEPOTKIT_REF } else { "main" }
 if (-not (Test-Path (Join-Path $DepotkitDir "CMakeLists.txt"))) {
     if (Test-Path $DepotkitDir) { Remove-Item -Recurse -Force $DepotkitDir }
-    git clone --depth 1 --branch $depotkitRef $depotkitUrl $DepotkitDir
+    # Fetch by ref so a commit hash works as well as a branch name.
+    git init -q $DepotkitDir
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git -C $DepotkitDir fetch -q --depth 1 $depotkitUrl $depotkitRef
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git -C $DepotkitDir checkout -q FETCH_HEAD
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -117,6 +122,22 @@ if ($useMingw) {
     & cmake --build $BuildPath --config Release --target steamidra_arach -j $env:NUMBER_OF_PROCESSORS
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Offline unit tests, here mainly for the Windows-only path checks (short names, junctions).
+if ($useMingw) {
+    & cmake --build $BuildPath --target plugin_tests -j $env:NUMBER_OF_PROCESSORS
+    $TestExe = Join-Path $BuildPath "plugin_tests.exe"
+} else {
+    & cmake --build $BuildPath --config Release --target plugin_tests -j $env:NUMBER_OF_PROCESSORS
+    $TestExe = Join-Path $BuildPath "Release\plugin_tests.exe"
+}
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$savedPath = $env:Path
+$env:Path = "$(Join-Path $QtPrefix 'bin');$env:Path"
+& $TestExe -o -,txt
+$testResult = $LASTEXITCODE
+$env:Path = $savedPath
+if ($testResult -ne 0) { exit $testResult }
 
 $ArachPath = Join-Path $BuildPath "dist\steamidra.arach"
 if (-not (Test-Path $ArachPath)) { throw "Expected artifact not found: $ArachPath" }

@@ -38,33 +38,38 @@ QString resolveUnderInstall(const QString& installPath, const QString& relative)
     if (needle.isEmpty())
         return {};
 
+    // Several files can end in the wanted path (a bare "Game.exe" matches every Game.exe).
+    // Take the shallowest, then the first by name, so the choice does not depend on the
+    // order the file system lists them in.
     const QString wantTail = QDir::cleanPath(rel).toLower();
+    QString best;
+    QString bestRel;
+    QString only;
+    int hits = 0;
     QDirIterator it(installPath, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
         if (it.fileName().toLower() != needle)
             continue;
+        ++hits;
         const QString abs = it.fileInfo().absoluteFilePath();
+        only = abs;
         const QString foundRel =
             QDir::cleanPath(QDir(installPath).relativeFilePath(abs)).replace(QLatin1Char('\\'),
                                                                             QLatin1Char('/'))
                 .toLower();
-        if (foundRel == wantTail || foundRel.endsWith(QLatin1Char('/') + wantTail))
-            return abs;
-    }
-    // Last resort: unique basename match.
-    QString only;
-    int hits = 0;
-    QDirIterator it2(installPath, QDir::Files, QDirIterator::Subdirectories);
-    while (it2.hasNext()) {
-        it2.next();
-        if (it2.fileName().toLower() != needle)
+        if (foundRel != wantTail && !foundRel.endsWith(QLatin1Char('/') + wantTail))
             continue;
-        ++hits;
-        only = it2.fileInfo().absoluteFilePath();
-        if (hits > 1)
-            return {};
+        const auto depth = foundRel.count(QLatin1Char('/'));
+        if (best.isEmpty() || depth < bestRel.count(QLatin1Char('/'))
+            || (depth == bestRel.count(QLatin1Char('/')) && foundRel < bestRel)) {
+            best = abs;
+            bestRel = foundRel;
+        }
     }
+    if (!best.isEmpty())
+        return best;
+    // Last resort: a unique file of that name, wherever it is.
     return hits == 1 ? only : QString();
 }
 

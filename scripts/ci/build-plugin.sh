@@ -23,8 +23,11 @@ fi
 DEPOTKIT_DIR="${DEPOTKIT_DIR:-${ROOT}/.ci/depotkit}"
 if [[ ! -f "${DEPOTKIT_DIR}/CMakeLists.txt" ]]; then
   rm -rf "${DEPOTKIT_DIR}"
-  git clone --depth 1 --branch "${DEPOTKIT_REF:-main}" \
-    "${DEPOTKIT_GIT_URL:-https://github.com/BadKiko/depotkit.git}" "${DEPOTKIT_DIR}"
+  # Fetch by ref so a commit hash works as well as a branch name.
+  git init -q "${DEPOTKIT_DIR}"
+  git -C "${DEPOTKIT_DIR}" fetch -q --depth 1 \
+    "${DEPOTKIT_GIT_URL:-https://github.com/BadKiko/depotkit.git}" "${DEPOTKIT_REF:-main}"
+  git -C "${DEPOTKIT_DIR}" checkout -q FETCH_HEAD
 fi
 
 if [[ ! -f "${QT_PATH}/lib/cmake/Qt6/Qt6Config.cmake" ]]; then

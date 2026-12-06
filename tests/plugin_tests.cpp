@@ -103,19 +103,20 @@ void PluginTests::otherOsCleanup()
     QVERIFY(writeFile(parent, u"outside"_s));
     const QDir root(parent.filePath(u"install"_s));
     const QStringList kept{u"shared.dat"_s, u"Saved/save.dat"_s, u"custom.dat"_s,
-                           u"duplicate.dat"_s, u"steam_appid.txt"_s, u"nonempty/custom"_s};
+                           u"steam_appid.txt"_s, u"nonempty/custom"_s,
+                           u"Keep.app/Saved/steam_appid.txt"_s};
+    QVERIFY(writeFile(root, u"duplicate.dat"_s));
     for (const QString& path : kept)
         QVERIFY(writeFile(root, path));
     QVERIFY(writeFile(root, u"other.dat"_s, "xyz"));
     QVERIFY(writeFile(root, u"Old.app/Contents/bin/old-build"_s));
     QVERIFY(writeFile(root, u"Old.app/Contents/steam_appid.txt"_s));
-    QVERIFY(writeFile(root, u"Keep.app/Saved/steam_appid.txt"_s));
     QVERIFY(root.mkpath(u"empty/child"_s));
     const QJsonArray files{
         fileEntry(u"other.dat"_s), fileEntry(u"shared.dat"_s), fileEntry(u"Saved/save.dat"_s),
         fileEntry(u"custom.dat"_s, "other size"),
-        // ODD: The first case-folded entry wins even if its size is wrong.
-        fileEntry(u"duplicate.dat"_s, "wrong size"), fileEntry(u"duplicate.dat"_s),
+        // Two other-OS depots can ship one path at different sizes: either size goes.
+        fileEntry(u"duplicate.dat"_s, "other size"), fileEntry(u"DUPLICATE.dat"_s),
         fileEntry(u"steam_appid.txt"_s), fileEntry(u"../outside"_s), fileEntry(u"missing"_s),
         fileEntry(u"nonempty"_s), dirEntry(u"Old.app"_s), dirEntry(u"Keep.app"_s),
         dirEntry(u"empty"_s), dirEntry(u"empty/child"_s)};
@@ -123,12 +124,10 @@ void PluginTests::otherOsCleanup()
     removeOtherOsLeftovers(root, files, depots, [] { return true; }, [] {});
     for (const QString& path : kept)
         QVERIFY2(root.exists(path), qPrintable(path));
-    // ODD: A same-size replacement is removed even if its bytes differ from the manifest.
+    // Bytes are not compared: a leftover is usually from an older build of that depot.
     QVERIFY(!root.exists(u"other.dat"_s));
+    QVERIFY(!root.exists(u"duplicate.dat"_s));
     QVERIFY(!root.exists(u"Old.app"_s));
-    // ODD: The bundle's app ID exception treats Saved as unprotected when it
-    // is the final parent component, even though ordinary files below it stay.
-    QVERIFY(!root.exists(u"Keep.app"_s));
     QVERIFY(!root.exists(u"empty"_s));
     QVERIFY(parent.exists(u"outside"_s));
 }
@@ -194,19 +193,20 @@ void PluginTests::reconcileWritesAndMergesInventory()
     QVERIFY(temp.isValid());
     const QDir root(temp.path());
     const QStringList kept{u"shared"_s, u"dlc"_s, u"steam_appid.txt"_s, u"modified"_s,
-                           u"resized"_s, u"disputed"_s};
+                           u"resized"_s, u"disputed"_s, u"user-dir/mine"_s};
     for (const QString& path : kept)
         QVERIFY(writeFile(root, path));
     QVERIFY(writeFile(root, u"stale"_s));
     QVERIFY(writeFile(root, u"retry"_s));
     QVERIFY(writeFile(root, u"foreign"_s));
-    QVERIFY(root.mkpath(u"old-dir"_s));
+    QVERIFY(root.mkpath(u"old-dir/child"_s));
     const auto dlc = depot(u"102"_s, {fileEntry(u"dlc"_s), fileEntry(u"shared"_s)});
     const auto drop = depot(u"101"_s, {fileEntry(u"stale"_s), fileEntry(u"shared"_s),
                                      fileEntry(u"steam_appid.txt"_s), fileEntry(u"modified"_s, "xyz"),
                                      fileEntry(u"resized"_s, "longer"), fileEntry(u"missing"_s),
                                      fileEntry(u"disputed"_s), fileEntry(u"disputed"_s, "xyz"),
-                                     dirEntry(u"old-dir"_s)});
+                                     dirEntry(u"old-dir"_s), dirEntry(u"old-dir/child"_s),
+                                     dirEntry(u"user-dir"_s)});
     auto old = inventory({drop, dlc});
     old.insert(u"pending"_s, QJsonArray{fileEntry(u"retry"_s)});
     QVERIFY(writeFile(root, markerName, QJsonDocument(old).toJson()));
@@ -221,8 +221,8 @@ void PluginTests::reconcileWritesAndMergesInventory()
     QVERIFY(sawUnchangedFiles);
     for (const QString& path : kept)
         QVERIFY2(root.exists(path), qPrintable(path));
-    // ODD: An empty stale directory is left behind; other-OS directories are pruned.
-    QVERIFY(root.exists(u"old-dir"_s));
+    // A stale directory goes once empty; one still holding a file of the user's stays.
+    QVERIFY(!root.exists(u"old-dir"_s));
     QVERIFY(!root.exists(u"stale"_s));
     QVERIFY(!root.exists(u"retry"_s));
     QVERIFY(!root.exists(u"foreign"_s));
@@ -329,10 +329,9 @@ void PluginTests::filterDepots_data()
     QTest::newRow("selected-mapped-and-unmapped") << false << true
         << QStringList{u"700"_s, u"301"_s}
         << QStringList{u"101"_s, u"102"_s, u"199"_s, u"300"_s, u"301"_s};
-    // ODD: Include-all removes the unlock key but leaves its manifest entry.
     QTest::newRow("all") << true << true << QStringList{}
         << QStringList{u"101"_s, u"102"_s, u"199"_s, u"200"_s, u"300"_s, u"301"_s, u"extra"_s};
-    // ODD: Without metadata, a nonnumeric ID survives with no selection.
+    // Without metadata a nonnumeric ID survives here; the download drops it as invalid.
     QTest::newRow("metadata-unavailable") << false << false << QStringList{}
         << QStringList{u"101"_s, u"102"_s, u"199"_s, u"extra"_s};
 }
@@ -364,8 +363,6 @@ void PluginTests::filterDepots()
     });
     QCOMPARE(url, u"https://api.steamcmd.net/v1/info/100"_s);
     QCOMPARE(parsed.depots.keys(), kept);
-    if (all)
-        kept.prepend(u"100"_s);
     QCOMPARE(parsed.manifests.keys(), kept);
     QCOMPARE(parsed.depotOsList.value(u"300"_s), metadata ? u"linux, windows"_s : QString());
 }
@@ -389,7 +386,8 @@ void PluginTests::collectLaunchMetadata()
     const QDir root(temp.path());
     for (const QString& path : {u"bin/Game.exe"_s, u"nested/tools/Editor.exe"_s,
                                 u"somewhere/Unique.exe"_s, u"redistributable/Unins000.exe"_s,
-                                u"a/Ambiguous.exe"_s, u"b/Ambiguous.exe"_s})
+                                u"a/Ambiguous.exe"_s, u"b/Ambiguous.exe"_s,
+                                u"0/deeper/Ambiguous.exe"_s})
         QVERIFY(writeFile(root, path));
     auto first = launchEntry(u" /Game.exe "_s, u"option"_s, u"LINUX,WINDOWS"_s);
     first.insert(u"workingdir"_s, u"\\bin"_s);
@@ -435,11 +433,9 @@ void PluginTests::collectLaunchMetadata()
     QCOMPARE(options[2].title, u"Unique (--name two words)"_s);
     // It scores the same as option 0's duplicate, and the earlier option wins a tie.
     QVERIFY(!options[2].isDefault);
-    // ODD: A bare basename picks the first matching suffix even if several
-    // exist. A missing directory prefix instead reaches the uniqueness check.
+    // A bare basename matching several files takes the shallowest, then the first by name.
     QCOMPARE(options[3].id, u"6"_s);
-    QVERIFY(options[3].path == root.filePath(u"a/Ambiguous.exe"_s)
-            || options[3].path == root.filePath(u"b/Ambiguous.exe"_s));
+    QCOMPARE(options[3].path, root.filePath(u"a/Ambiguous.exe"_s));
     QVERIFY(!options[3].isDefault);
 
     QLocale::setDefault(QLocale(QLocale::Russian));
@@ -571,8 +567,8 @@ void PluginTests::depotkitOsFallbackAndInvalidId()
             ids.append(req->depots[i].depot_id);
         return DEPOTKIT_OK;
     };
-    // ODD: When all candidates fail OS selection, the download falls back to
-    // every candidate, even ones explicitly tagged for a different OS.
+    // When no depot matches the wanted OS, every depot is downloaded: on Linux that is
+    // the Windows build, which runs under Proton.
     QTest::ignoreMessage(QtWarningMsg, "[steamidra] keeping file inventory: incomplete depot download");
     QVERIFY(runDepotkit(u"100"_s, parsed, staging.path(), staging.path(), u"osx"_s,
                         true, {}, {}, nullptr, download).isEmpty());
