@@ -8,6 +8,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
+#include <QProcess>
 #include <QRegularExpression>
 
 namespace steamidra {
@@ -82,6 +84,35 @@ QJsonObject fetchSteamcmdApp(const QString& appid, const SteamInfoGet& get = htt
         .toObject()
         .value(id)
         .toObject();
+}
+
+// Steam gives arguments as a list or as one command-line string; a string keeps
+// quoted parts ("two words") together.
+QStringList steamLaunchArguments(const QJsonValue& value)
+{
+    QStringList out;
+    if (value.isArray()) {
+        for (const QJsonValue& v : value.toArray()) {
+            const QString a = v.toString().trimmed();
+            if (!a.isEmpty())
+                out.append(a);
+        }
+        return out;
+    }
+    return QProcess::splitCommand(value.toString().trimmed());
+}
+
+// Steam's localized description in the app's language, else English, else Russian.
+QString steamLaunchTitle(const QJsonObject& loc)
+{
+    const QString own = QLocale().language() == QLocale::Russian ? QStringLiteral("russian")
+                                                                 : QStringLiteral("english");
+    for (const QString& key : {own, QStringLiteral("english"), QStringLiteral("russian")}) {
+        const QString title = loc.value(key).toString().trimmed();
+        if (!title.isEmpty())
+            return title;
+    }
+    return {};
 }
 
 int scoreSteamLaunchEntry(const QJsonObject& entry)
@@ -162,20 +193,7 @@ ResolvedLaunchExe launchFromSteamApp(const QString& installPath, const QJsonObje
     if (out.workingDirectory.isEmpty())
         out.workingDirectory = QFileInfo(absExe).absolutePath();
 
-    const QJsonValue argsVal = best.value(QStringLiteral("arguments"));
-    if (argsVal.isArray()) {
-        for (const QJsonValue& v : argsVal.toArray()) {
-            const QString a = v.toString().trimmed();
-            if (!a.isEmpty())
-                out.arguments.append(a);
-        }
-    } else {
-        const QString args = argsVal.toString().trimmed();
-        if (!args.isEmpty()) {
-            out.arguments =
-                args.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
-        }
-    }
+    out.arguments = steamLaunchArguments(best.value(QStringLiteral("arguments")));
     return out;
 }
 
@@ -259,28 +277,9 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
                 if (opt.workingDirectory.isEmpty())
                     opt.workingDirectory = QFileInfo(absExe).absolutePath();
 
-                const QJsonValue argsVal = entry.value(QStringLiteral("arguments"));
-                if (argsVal.isArray()) {
-                    for (const QJsonValue& v : argsVal.toArray()) {
-                        const QString a = v.toString().trimmed();
-                        if (!a.isEmpty())
-                            opt.arguments.append(a);
-                    }
-                } else {
-                    const QString args = argsVal.toString().trimmed();
-                    if (!args.isEmpty()) {
-                        opt.arguments =
-                            args.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
-                    }
-                }
+                opt.arguments = steamLaunchArguments(entry.value(QStringLiteral("arguments")));
 
-                // Title / Description
-                QString title;
-                const QJsonObject loc = entry.value(QStringLiteral("description_loc")).toObject();
-                if (loc.contains(QStringLiteral("russian")))
-                    title = loc.value(QStringLiteral("russian")).toString().trimmed();
-                if (title.isEmpty() && loc.contains(QStringLiteral("english")))
-                    title = loc.value(QStringLiteral("english")).toString().trimmed();
+                QString title = steamLaunchTitle(entry.value(QStringLiteral("description_loc")).toObject());
                 if (title.isEmpty())
                     title = entry.value(QStringLiteral("description")).toString().trimmed();
                 if (title.isEmpty() || title.compare(QStringLiteral("launch"), Qt::CaseInsensitive) == 0
@@ -295,22 +294,24 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
                 }
                 opt.title = title;
 
-                bool duplicate = false;
-                for (const auto& existing : options) {
-                    if (existing.path.compare(opt.path, Qt::CaseInsensitive) == 0
-                        && existing.arguments == opt.arguments) {
-                        duplicate = true;
+                // The same command listed twice keeps its first title but its best score,
+                // so a duplicate marked "default" still makes it the default.
+                int index = -1;
+                for (int i = 0; i < options.size(); ++i) {
+                    if (options[i].path.compare(opt.path, Qt::CaseInsensitive) == 0
+                        && options[i].arguments == opt.arguments) {
+                        index = i;
                         break;
                     }
                 }
-                if (duplicate)
-                    continue;
-
+                if (index < 0) {
+                    index = options.size();
+                    options.append(opt);
+                }
                 if (score > bestScore) {
                     bestScore = score;
-                    bestIndex = options.size();
+                    bestIndex = index;
                 }
-                options.append(opt);
             }
 
             if (bestIndex >= 0 && bestIndex < options.size())

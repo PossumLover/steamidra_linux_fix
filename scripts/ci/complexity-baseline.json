@@ -6,6 +6,6 @@
  "src/install_pipeline.cpp::steamidra::runInstallPipeline( const QString & pluginRoot , const QString & appid , const QString & title , const QString & targetPath , const PluginSettings & settings , bool force , const QStringList & selectedAddonIds , const std :: function<void(const arachnel::core::OwnedDownloadProgress&)> & onProgress , const std :: function<bool()> & shouldCancel , depotkit_control * downloadCtrl , const std :: function<bool()> & beginCleanup)": 31,
  "src/online_fix_embed.cpp::steamidra::embedOnlineFix( const QString & installPath , const QString & appid , const QString & pluginRoot , const QJsonObject & settingsJson , bool force)": 41,
  "src/online_fix_embed.cpp::steamidra::peHasExportName( const QString & path , const char * exportName)": 27,
- "src/steam_launch.cpp::steamidra::collectLaunchOptions( const QString & installPath , const QString & appid , const SteamInfoGet & get)": 41,
+ "src/steam_launch.cpp::steamidra::collectLaunchOptions( const QString & installPath , const QString & appid , const SteamInfoGet & get)": 34,
  "src/steamidra_plugin.cpp::steamidra::SteamidraPlugin::launchInfo( const arachnel :: core :: LibraryGame & local) const": 37
 }

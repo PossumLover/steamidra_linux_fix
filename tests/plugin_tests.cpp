@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QLocale>
 #include <QtTest>
 
 #include <stdexcept>
@@ -380,34 +381,43 @@ void PluginTests::collectLaunchMetadata()
         {u"5"_s, launchEntry(u"Unins000.exe"_s)}, {u"6"_s, launchEntry(u"Ambiguous.exe"_s)},
         {u"7"_s, launchEntry(u"missing.exe"_s)}, {u"8"_s, 1},
         {u"9"_s, launchEntry(u"wrong/Ambiguous.exe"_s)}};
-    const auto options = collectLaunchOptions(root.path(), u" 100 "_s,
-        [&](const QString&, int, const auto&, QString*) {
-            return steamInfo({{u"config"_s, QJsonObject{{u"launch"_s, launch}}}});
-        });
+    const auto steam = [&](const QString&, int, const auto&, QString*) {
+        return steamInfo({{u"config"_s, QJsonObject{{u"launch"_s, launch}}}});
+    };
+    QLocale::setDefault(QLocale(QLocale::English));
+    const auto options = collectLaunchOptions(root.path(), u" 100 "_s, steam);
     QCOMPARE(options.size(), 4);
     QCOMPARE(options[0].id, u"0"_s);
     QCOMPARE(options[0].path, root.filePath(u"bin/Game.exe"_s));
     QCOMPARE(options[0].workingDirectory, root.filePath(u"bin"_s));
     QCOMPARE(options[0].arguments, QStringList{u"--mode two"_s});
-    // ODD: Russian takes priority over English without checking the user's locale.
-    QCOMPARE(options[0].title, u"Russian title"_s);
-    // ODD: Deduplication discards a higher-scoring default before default selection.
-    QVERIFY(!options[0].isDefault);
+    // Titles follow the app's language (English here, see below for Russian).
+    QCOMPARE(options[0].title, u"English title"_s);
+    // The duplicate of option 0 is typed "default", so option 0 is the default.
+    QVERIFY(options[0].isDefault);
     QCOMPARE(options[1].path, root.filePath(u"nested/tools/Editor.exe"_s));
     QCOMPARE(options[1].title, u"English editor"_s);
     QVERIFY(!options[1].isDefault);
     QCOMPARE(options[2].path, root.filePath(u"somewhere/Unique.exe"_s));
     QCOMPARE(options[2].workingDirectory, root.filePath(u"somewhere"_s));
-    // ODD: String arguments split on whitespace even inside quotes.
-    QCOMPARE(options[2].arguments, (QStringList{u"--name"_s, u"\"two"_s, u"words\""_s}));
-    QCOMPARE(options[2].title, u"Unique (--name \"two words\")"_s);
-    QVERIFY(options[2].isDefault);
+    // A quoted string argument stays one argument.
+    QCOMPARE(options[2].arguments, (QStringList{u"--name"_s, u"two words"_s}));
+    QCOMPARE(options[2].title, u"Unique (--name two words)"_s);
+    // It scores the same as option 0's duplicate, and the earlier option wins a tie.
+    QVERIFY(!options[2].isDefault);
     // ODD: A bare basename picks the first matching suffix even if several
     // exist. A missing directory prefix instead reaches the uniqueness check.
     QCOMPARE(options[3].id, u"6"_s);
     QVERIFY(options[3].path == root.filePath(u"a/Ambiguous.exe"_s)
             || options[3].path == root.filePath(u"b/Ambiguous.exe"_s));
     QVERIFY(!options[3].isDefault);
+
+    QLocale::setDefault(QLocale(QLocale::Russian));
+    const auto russian = collectLaunchOptions(root.path(), u"100"_s, steam);
+    QLocale::setDefault(QLocale(QLocale::English));
+    QCOMPARE(russian[0].title, u"Russian title"_s);
+    // An empty Russian title falls back to English.
+    QCOMPARE(russian[1].title, u"English editor"_s);
 }
 
 void PluginTests::collectLaunchHeuristic()
