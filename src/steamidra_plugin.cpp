@@ -110,7 +110,7 @@ QString SteamidraPlugin::version() const
         if (!ver.isEmpty())
             return ver;
     }
-    return QStringLiteral("0.6.22.11");
+    return QStringLiteral("0.6.22.12");
 }
 
 QStringList SteamidraPlugin::capabilities() const

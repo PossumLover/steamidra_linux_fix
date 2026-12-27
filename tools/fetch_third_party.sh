@@ -20,6 +20,10 @@ rel=json.load(urllib.request.urlopen(req,timeout=60))
 url=None
 for a in rel.get("assets") or []:
   n=a.get("name") or ""
+  # The Linux release targets x86_64. AArch64 also publishes an "Any"
+  # archive and can appear first in GitHub's asset list.
+  if "x86_64" not in n:
+    continue
   if "Any" in n and (n.endswith(".7z") or n.endswith(".zip")):
     url=a.get("browser_download_url"); break
   if n.endswith(".zip") and not url:
@@ -27,12 +31,12 @@ for a in rel.get("assets") or []:
 print(url or "")
 PY
 )"
-    [[ -n "$URL" ]] || { echo "No SLSsteam asset"; exit 1; }
+    [[ -n "$URL" ]] || { echo "No x86_64 SLSsteam asset"; exit 1; }
     TMP="$(mktemp -d)"
     mkdir -p "$TMP/out"
     curl -fL --retry 5 --retry-all-errors -o "$TMP/sls.bin" "$URL"
     if ! 7z x "$TMP/sls.bin" "-o$TMP/out" -y >/dev/null; then
-      if file "$TMP/sls.bin" | grep -qiE 'Zip archive|zip compressed data'; then
+      if file "$TMP/sls.bin" | grep -qiE '^.*: Zip archive data'; then
         unzip -qo "$TMP/sls.bin" -d "$TMP/out"
       else
         echo "Failed to extract SLSsteam from $URL"
