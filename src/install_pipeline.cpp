@@ -1,4 +1,5 @@
 #include "install_pipeline_internal.h"
+#include "download_workers.h"
 
 #include "online_fix_embed.h"
 #include "steam_launch_internal.h"
@@ -735,8 +736,8 @@ depotkit_request buildDepotkitRequest(const QString& appid, const std::vector<de
     req.depots = depots.data();
     req.depot_count = depots.size();
     req.install_dir = installDir.constData();
-    // 48 parallel HTTP/2 workers flake hard on some CDNs; keep it spicy but saner.
-    req.max_downloads = 24;
+    req.max_downloads = downloadWorkersForPath(installDir);
+    qInfo() << "[steamidra] download workers" << req.max_downloads;
     // Always SHA1-check existing files. Size-only skip treats SetEndOfFile stubs as done.
     req.validate = 1;
     req.cell_id = 0;

@@ -1,3 +1,4 @@
+#include "download_workers.h"
 #include "install_pipeline_internal.h"
 #include "online_fix_embed.h"
 #include "steam_launch_internal.h"
@@ -153,6 +154,22 @@ class PluginTests : public QObject {
     Q_OBJECT
 
 private slots:
+#if defined(Q_OS_LINUX)
+    void workersFollowDiskType()
+    {
+        QTemporaryDir sys;
+        QVERIFY(sys.isValid());
+        const QDir disk(sys.path());
+        const auto partition = disk.filePath(u"sdb1"_s);
+        QVERIFY(writeFile(disk, u"sdb1/partition"_s, "1\n"));
+        QCOMPARE(downloadWorkersForDevice(partition), 24);
+        QVERIFY(writeFile(disk, u"queue/rotational"_s, "1\n"));
+        QCOMPARE(downloadWorkersForDevice(disk.path()), 4);
+        QCOMPARE(downloadWorkersForDevice(partition), 4);
+        QVERIFY(writeFile(disk, u"queue/rotational"_s, "0\n"));
+        QCOMPARE(downloadWorkersForDevice(partition), 24);
+    }
+#endif
     void otherOsCleanup();
     void otherOsStopsBeforeNextRemoval();
     void otherOsBundleKeepsShippedAndProtected();
