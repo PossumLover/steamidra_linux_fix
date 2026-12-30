@@ -87,6 +87,7 @@ export DEPOTKIT_DIR=~/path/to/depotkit
 | `includeDlc` | Also download DLC depots (default `false`) |
 | `hubcapApiKey` | Optional Hubcap `smm…` key for richer library dates |
 | `manifestCatalogUrl` | Override catalog JSON URL |
+| `depotKeysUrl` | Fallback depot-key store used only when the relay Lua's key fails to decrypt a depot (empty disables) |
 | `manifestCatalogTtlMinutes` | Disk cache TTL before re-download (default `5`) |
 | `manifestCatalogTtlHours` | Legacy; used only if minutes key is unset |
 | `steamPath` | Override Steam root |

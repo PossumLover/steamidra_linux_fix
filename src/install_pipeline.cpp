@@ -8,6 +8,7 @@
 #include <depotkit.h>
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QDirIterator>
@@ -137,6 +138,188 @@ LuaParsed parseLua(const QString& text)
         }
     }
     return out;
+}
+
+bool isHex64(const QString& key)
+{
+    if (key.size() != 64)
+        return false;
+    for (const QChar c : key) {
+        const ushort u = c.unicode();
+        if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F')))
+            return false;
+    }
+    return true;
+}
+
+bool isDepotKeyRejection(const QString& detail)
+{
+    static const QStringList needles{
+        QStringLiteral("EVP decrypt failed"),
+        QStringLiteral("BCryptDecrypt failed"),
+        QStringLiteral("unknown chunk compression"),
+        QStringLiteral("chunk adler mismatch"),
+        QStringLiteral("chunk uncompressed size mismatch"),
+    };
+    for (const QString& needle : needles) {
+        if (detail.contains(needle, Qt::CaseInsensitive))
+            return true;
+    }
+    return false;
+}
+
+QString depotKeysCachePath(const PluginSettings& settings)
+{
+    if (settings.settingsPath.isEmpty())
+        return {};
+    return QFileInfo(settings.settingsPath).absolutePath()
+           + QStringLiteral("/depotkeys-cache.json");
+}
+
+QByteArray readFreshDepotKeyCache(const PluginSettings& settings)
+{
+    const QString path = depotKeysCachePath(settings);
+    if (path.isEmpty())
+        return {};
+    const QFileInfo info(path);
+    if (!info.isFile())
+        return {};
+    const QDateTime modified = info.lastModified();
+    if (!modified.isValid() || modified.secsTo(QDateTime::currentDateTimeUtc()) > 24 * 3600)
+        return {};
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return file.readAll();
+}
+
+void writeDepotKeyCache(const PluginSettings& settings, const QByteArray& raw)
+{
+    const QString path = depotKeysCachePath(settings);
+    if (path.isEmpty() || raw.isEmpty())
+        return;
+    QJsonParseError error{};
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject())
+        return;
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (file.open(QIODevice::WriteOnly) && file.write(raw) == raw.size())
+        file.commit();
+}
+
+QHash<QString, QString> depotKeyOverridesFromJson(const QByteArray& raw,
+                                                  const QMap<QString, QString>& depots)
+{
+    QHash<QString, QString> overrides;
+    if (raw.isEmpty() || depots.isEmpty())
+        return overrides;
+    QJsonParseError error{};
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject())
+        return overrides;
+    const QJsonObject object = doc.object();
+    for (auto it = depots.cbegin(); it != depots.cend(); ++it) {
+        const QJsonValue value = object.value(it.key());
+        if (!value.isString())
+            continue;
+        const QString key = value.toString().trimmed().toLower();
+        if (!isHex64(key) || key == it.value().toLower())
+            continue;
+        overrides.insert(it.key(), key);
+    }
+    return overrides;
+}
+
+QString learnedDepotKeyOverridesPath(const PluginSettings& settings)
+{
+    if (settings.settingsPath.isEmpty())
+        return {};
+    return QFileInfo(settings.settingsPath).absolutePath()
+           + QStringLiteral("/depotkey-overrides.json");
+}
+
+QHash<QString, QString> learnedDepotKeyOverrides(const PluginSettings& settings,
+                                                 const QMap<QString, QString>& depots)
+{
+    const QString path = learnedDepotKeyOverridesPath(settings);
+    if (path.isEmpty())
+        return {};
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return depotKeyOverridesFromJson(file.readAll(), depots);
+}
+
+void rememberDepotKeyOverrides(const PluginSettings& settings,
+                               const QHash<QString, QString>& overrides)
+{
+    const QString path = learnedDepotKeyOverridesPath(settings);
+    if (path.isEmpty() || overrides.isEmpty())
+        return;
+    QJsonObject object;
+    {
+        QFile existing(path);
+        if (existing.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(existing.readAll());
+            if (doc.isObject())
+                object = doc.object();
+        }
+    }
+    for (auto it = overrides.cbegin(); it != overrides.cend(); ++it)
+        object.insert(it.key(), it.value());
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (file.open(QIODevice::WriteOnly)
+        && file.write(QJsonDocument(object).toJson(QJsonDocument::Indented)) > 0)
+        file.commit();
+}
+
+QHash<QString, QString> fetchDepotKeyOverrides(const PluginSettings& settings,
+                                               const QMap<QString, QString>& depots,
+                                               const SteamInfoGet& get)
+{
+    const QString url = settings.depotKeysUrl.trimmed();
+    if (url.isEmpty() || depots.isEmpty())
+        return {};
+    QByteArray raw = readFreshDepotKeyCache(settings);
+    if (raw.isEmpty()) {
+        QString error;
+        raw = get(url, 120000, {}, &error);
+        if (!raw.isEmpty())
+            writeDepotKeyCache(settings, raw);
+        else {
+            // A failed refresh can still use an older copy if one is on disk.
+            const QString path = depotKeysCachePath(settings);
+            if (!path.isEmpty()) {
+                QFile file(path);
+                if (file.open(QIODevice::ReadOnly))
+                    raw = file.readAll();
+            }
+        }
+    }
+    return depotKeyOverridesFromJson(raw, depots);
+}
+
+int applyDepotKeyOverrides(LuaParsed& parsed, QString& lua,
+                           const QHash<QString, QString>& overrides)
+{
+    int changed = 0;
+    for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
+        auto depot = parsed.depots.find(it.key());
+        if (depot == parsed.depots.end() || depot.value().compare(it.value(), Qt::CaseInsensitive) == 0)
+            continue;
+        depot.value() = it.value().toLower();
+        const QRegularExpression lineRe(
+            QStringLiteral("(addappid\\(\\s*%1\\s*,\\s*\\d+\\s*,\\s*[\"'])[0-9a-fA-F]{64}"
+                           "([\"']\\s*\\))")
+                .arg(QRegularExpression::escape(it.key())));
+        lua.replace(lineRe, QStringLiteral("\\1%1\\2").arg(depot.value()));
+        ++changed;
+        qInfo().noquote() << "[steamidra] depot" << it.key()
+                          << "key replaced from fallback key store";
+    }
+    return changed;
 }
 
 /** Extract .lua / .manifest from a ZIP in memory (no zip on disk, Defender MalUri).
@@ -779,8 +962,10 @@ bool downloadAndDetectSkippedDepots(
                                 ? QString::fromUtf8(depotkit_strerror(rc))
                                 : bridge.lastDetail;
         qWarning().noquote() << "[steamidra] depotkit failed" << why;
-        throw std::runtime_error(
-             QStringLiteral("depotkit failed: %1").arg(why).toStdString());
+        const QString message = QStringLiteral("depotkit failed: %1").arg(why);
+        if (isDepotKeyRejection(why))
+            throw DepotKeyError(message.toStdString());
+        throw std::runtime_error(message.toStdString());
     }
     return bridge.skippedDepot;
 }
@@ -2057,7 +2242,7 @@ InstallPipelineResult runInstallPipeline(
             throw std::runtime_error("Cannot create staging directory");
 
         emitProgress(onProgress, 0, QStringLiteral("Getting game info…"));
-        const QString lua = fetchLua(app, settings, staging.path(), onProgress, services.relayGet);
+        QString lua = fetchLua(app, settings, staging.path(), onProgress, services.relayGet);
         LuaParsed parsed = parseLua(lua);
         // Local *.manifest from Ryuu are required: anonymous Steam returns 401 without
         // -manifestfile. Staging filenames override any lua setManifestid pins.
@@ -2069,6 +2254,9 @@ InstallPipelineResult runInstallPipeline(
         // this branch is what actually starts the DLC download.
         const bool downloadAllDlc = settings.includeDlc || !selectedDlc.isEmpty();
         filterPrimaryDepots(app, parsed, downloadAllDlc, selectedDlc, services.steamInfoGet);
+        if (const auto learnedKeys = learnedDepotKeyOverrides(settings, parsed.depots);
+            !learnedKeys.isEmpty())
+            applyDepotKeyOverrides(parsed, lua, learnedKeys);
         writeSteamPluginLua(steam, app, lua);
 
         qInfo().noquote() << "[steamidra] depots" << parsed.depots.keys().join(QLatin1Char(','))
@@ -2081,9 +2269,29 @@ InstallPipelineResult runInstallPipeline(
         QDir().mkpath(installPath);
         const auto mutex = installMutex(installPath);
         QMutexLocker installLock(mutex.data());
-        const QJsonObject inventory =
-            runDepotkit(app, parsed, installPath, staging.path(), depotOs, force, onProgress,
-                        shouldCancel, downloadCtrl, services.download);
+        const auto runDownload = [&]() {
+            return runDepotkit(app, parsed, installPath, staging.path(), depotOs, force,
+                               onProgress, shouldCancel, downloadCtrl, services.download);
+        };
+        QJsonObject inventory;
+        try {
+            inventory = runDownload();
+        } catch (const DepotKeyError& keyError) {
+            // Relay Lua keys occasionally point at the wrong depot or a stale key
+            // (Cities: Skylines II Park Adventures depot 4544310). Refresh the affected
+            // keys from the fallback store and retry once; completed chunks are reused.
+            const auto overrides =
+                fetchDepotKeyOverrides(settings, parsed.depots, services.relayGet);
+            if (applyDepotKeyOverrides(parsed, lua, overrides) == 0)
+                throw;
+            qWarning().noquote() << "[steamidra] depot key rejected (" << keyError.what()
+                                 << "), retrying with updated key(s)";
+            emitProgress(onProgress, 1, QStringLiteral("Depot key updated. Retrying download."),
+                         QStringLiteral("starting"));
+            writeSteamPluginLua(steam, app, lua);
+            inventory = runDownload();
+            rememberDepotKeyOverrides(settings, overrides);
+        }
         reconcileDownloadedFiles(installPath, inventory, shouldCancel, downloadCtrl, beginCleanup);
 
         const OnlineFixResult fix =

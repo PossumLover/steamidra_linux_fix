@@ -21,6 +21,7 @@ PluginSettings loadPluginSettings(const QString& settingsFilePath)
         const QJsonObject pub{
             {QStringLiteral("relayBaseUrl"), s.relayBaseUrl},
             {QStringLiteral("manifestCatalogUrl"), s.manifestCatalogUrl},
+            {QStringLiteral("depotKeysUrl"), s.depotKeysUrl},
             {QStringLiteral("manifestCatalogTtlMinutes"), s.manifestCatalogTtlMinutes},
             {QStringLiteral("depotOs"), s.depotOs},
             {QStringLiteral("includeDlc"), s.includeDlc},
@@ -41,6 +42,7 @@ PluginSettings loadPluginSettings(const QString& settingsFilePath)
     str("relayBaseUrl", s.relayBaseUrl);
     str("relayClientToken", s.relayClientToken);
     str("manifestCatalogUrl", s.manifestCatalogUrl);
+    str("depotKeysUrl", s.depotKeysUrl);
     str("steamPath", s.steamPath);
     str("libraryFolder", s.libraryFolder);
     str("depotOs", s.depotOs);

@@ -7,6 +7,7 @@
   "libraryFolder": "",
   "includeDlc": false,
   "manifestCatalogUrl": "https://raw.githubusercontent.com/BadKikoSecond/arachnel_plugin_steamidra/master/catalog/games-manifest-catalog.json",
+  "depotKeysUrl": "https://api.993499094.xyz/depotkeys.json",
   "manifestCatalogTtlHours": 24,
   "autoEmbedOnlineFix": true,
   "onlineFixOnWeakMultiplayer": false,

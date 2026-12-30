@@ -7,11 +7,18 @@
 #include <QSet>
 
 #include <functional>
+#include <stdexcept>
 
 class QDir;
 class QJsonArray;
 
 namespace steamidra {
+
+// The downloader decrypted a chunk with the wrong key: the Lua key for that depot is bad.
+class DepotKeyError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct LuaParsed {
     QMap<QString, QString> depots;

@@ -187,6 +187,8 @@ private slots:
     void filterDepotsKeepsIndependentMaps();
     void installPipeline_data();
     void installPipeline();
+    void depotKeyRetry_data();
+    void depotKeyRetry();
     void ownedDownloadValidation_data();
     void ownedDownloadValidation();
     void ownedDownloadResult_data();
@@ -741,6 +743,117 @@ void PluginTests::installPipeline()
     } else {
         QVERIFY(!marker.contains(u"launchOptions"_s));
     }
+}
+
+void PluginTests::depotKeyRetry_data()
+{
+    QTest::addColumn<QString>("fallbackDepot");
+    QTest::addColumn<QString>("fallbackKey");
+    QTest::addColumn<bool>("useUrl");
+    QTest::addColumn<bool>("expectOk");
+    QTest::addColumn<int>("downloads");
+    QTest::newRow("relay-key-fails-fallback-fixes")
+        << u"101"_s << QString(64, u'b') << true << true << 2;
+    QTest::newRow("fallback-same-key-still-fails")
+        << u"101"_s << QString(64, u'a') << true << false << 1;
+    QTest::newRow("fallback-disabled")
+        << u"101"_s << QString(64, u'b') << false << false << 1;
+    QTest::newRow("fallback-missing-depot")
+        << u"999"_s << QString(64, u'b') << true << false << 1;
+}
+
+void PluginTests::depotKeyRetry()
+{
+    QFETCH(QString, fallbackDepot);
+    QFETCH(QString, fallbackKey);
+    QFETCH(bool, useUrl);
+    QFETCH(bool, expectOk);
+    QFETCH(int, downloads);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(root.mkpath(u"steam/steamapps"_s));
+    PluginSettings settings;
+    settings.steamPath = root.filePath(u"steam"_s);
+    settings.libraryFolder = root.filePath(u"library"_s);
+    settings.relayBaseUrl = u"https://relay.invalid"_s;
+    settings.settingsPath = root.filePath(u"config/settings.json"_s);
+    settings.depotKeysUrl = useUrl ? u"https://keys.invalid/depotkeys.json"_s : QString();
+    settings.autoEmbedOnlineFix = false;
+    settings.includeDlc = false;
+    const QByteArray oldKey(64, 'a');
+    const QByteArray goodKey = fallbackKey == QString::fromLatin1(oldKey)
+                                   ? QByteArray()
+                                   : fallbackKey.toLatin1();
+    const QByteArray lua = "addappid(100, 1, \"" + QByteArray(64, '0') + "\")\n"
+        "addappid(101, 1, \"" + oldKey + "\")\nsetManifestid(101, \"1\")";
+    const QByteArray name = "101_42.manifest";
+    const QByteArray contents = "fake manifest";
+    QByteArray zip(30, '\0');
+    zip.replace(0, 4, "PK\x03\x04");
+    zip[18] = char(contents.size());
+    zip[22] = char(contents.size());
+    zip[26] = char(name.size());
+    zip += name + contents;
+    QStringList requests;
+    const auto relay = [&](const QString& url, int, const auto&, QString*) {
+        requests.append(url);
+        if (url.endsWith(u"=lua"_s))
+            return lua;
+        if (url == u"https://keys.invalid/depotkeys.json"_s)
+            return QJsonDocument(QJsonObject{{fallbackDepot, fallbackKey}}).toJson();
+        return zip;
+    };
+    const auto info = [&](const QString& url, int, const auto&, QString*) {
+        requests.append(url);
+        const QJsonObject app{{u"depots"_s, QJsonObject{
+            {u"101"_s, QJsonObject{{u"config"_s, QJsonObject{{u"oslist"_s, u"windows"_s}}}}}}}};
+        return steamInfo(app);
+    };
+    int downloadCount = 0;
+    QByteArray downloadedKey;
+    const auto download = [&](const depotkit_request* req, depotkit_progress_fn report, void* user,
+                              depotkit_control*) {
+        ++downloadCount;
+        const QByteArray key(req->depots[0].key_hex);
+        if (goodKey.isEmpty() || key != goodKey) {
+            depotkit_progress event{};
+            event.phase = DEPOTKIT_PHASE_DOWNLOADING;
+            event.detail = "chunk download failed for Game/file: EVP decrypt failed";
+            report(&event, user);
+            return DEPOTKIT_ERR_NETWORK;
+        }
+        downloadedKey = key;
+        return DEPOTKIT_OK;
+    };
+    const auto run = [&]() {
+        return runInstallPipeline(
+            root.path(), u"100"_s, u"Test Game"_s, QString(), settings, false, {},
+            [](const auto&) {}, [] { return false; }, nullptr, [] { return true; },
+            {relay, info, download});
+    };
+    const auto result = run();
+    QCOMPARE(result.ok, expectOk);
+    QCOMPARE(downloadCount, downloads);
+    if (!expectOk) {
+        QVERIFY(result.error.contains(u"chunk download failed"_s));
+        if (!useUrl)
+            QVERIFY(!requests.contains(u"https://keys.invalid/depotkeys.json"_s));
+        return;
+    }
+    QVERIFY(result.error.isEmpty());
+    QCOMPARE(downloadedKey, fallbackKey.toLatin1());
+    const QByteArray written = readFile(root, u"steam/config/stplug-in/100.lua"_s);
+    QVERIFY(written.contains(fallbackKey.toLatin1()));
+    QVERIFY(!written.contains(oldKey));
+    const int keyRequests = requests.count(u"https://keys.invalid/depotkeys.json"_s);
+    QCOMPARE(keyRequests, 1);
+    // The repaired key is remembered and applied before the next download without a fetch.
+    QVERIFY(QFile::remove(root.filePath(u"config/depotkeys-cache.json"_s)));
+    const auto again = run();
+    QVERIFY2(again.ok, qPrintable(again.error));
+    QCOMPARE(downloadCount, downloads + 1);
+    QCOMPARE(requests.count(u"https://keys.invalid/depotkeys.json"_s), keyRequests);
 }
 
 void PluginTests::ownedDownloadValidation_data()
