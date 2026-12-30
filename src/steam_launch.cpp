@@ -125,21 +125,28 @@ QString steamLaunchTitle(const QJsonObject& loc)
     return {};
 }
 
-int scoreSteamLaunchEntry(const QJsonObject& entry)
+QString launchPlatform(const QString& depotOs)
+{
+    const QString os = depotOs.trimmed().toLower();
+    if (os == QStringLiteral("linux"))
+        return os;
+    if (os == QStringLiteral("macos") || os == QStringLiteral("osx"))
+        return QStringLiteral("macos");
+    return QStringLiteral("windows");
+}
+
+int scoreSteamLaunchEntry(const QJsonObject& entry, const QString& platform)
 {
     const QString executable = entry.value(QStringLiteral("executable")).toString().trimmed();
     if (executable.isEmpty() || isBannedLaunchExeName(QFileInfo(executable).fileName()))
         return -1;
 
     const QJsonObject cfg = entry.value(QStringLiteral("config")).toObject();
-    const QString oslist = cfg.value(QStringLiteral("oslist")).toString().toLower();
-    // Windows PE only (native or Proton).
-    if (!oslist.isEmpty() && !oslist.contains(QStringLiteral("windows")))
+    const QString oslist = cfg.value(QStringLiteral("oslist")).toString().trimmed().toLower();
+    if (!oslist.isEmpty() && !oslist.split(QRegularExpression(QStringLiteral("\\s*,\\s*"))).contains(platform))
         return -1;
 
-    int score = 10;
-    if (oslist.isEmpty() || oslist.contains(QStringLiteral("windows")))
-        score += 100;
+    int score = 110;
 
     const QString type = entry.value(QStringLiteral("type")).toString().trimmed().toLower();
     if (type.isEmpty() || type == QStringLiteral("default"))
@@ -148,105 +155,76 @@ int scoreSteamLaunchEntry(const QJsonObject& entry)
         score -= 20;
 
     const QString exeLower = executable.toLower();
-    if (exeLower.endsWith(QStringLiteral(".exe")))
+    if (exeLower.endsWith(QStringLiteral(".exe")) == (platform == QStringLiteral("windows")))
         score += 30;
     if (exeLower.contains(QStringLiteral("launcher")))
         score -= 25;
     return score;
 }
 
-ResolvedLaunchExe launchFromSteamApp(const QString& installPath, const QJsonObject& app)
+QString optionTitle(const QJsonObject& entry, const SteamLaunchOption& opt)
 {
-    ResolvedLaunchExe out;
-    const QJsonObject launchMap =
-        app.value(QStringLiteral("config")).toObject().value(QStringLiteral("launch")).toObject();
-    if (launchMap.isEmpty())
-        return out;
+    QString title = steamLaunchTitle(entry.value(QStringLiteral("description_loc")).toObject());
+    if (title.isEmpty())
+        title = entry.value(QStringLiteral("description")).toString().trimmed();
+    if (!title.isEmpty() && title.compare(QStringLiteral("launch"), Qt::CaseInsensitive) != 0
+        && title.compare(QStringLiteral("play"), Qt::CaseInsensitive) != 0)
+        return title;
+    const QString stem = QFileInfo(opt.path).completeBaseName();
+    if (!opt.arguments.isEmpty())
+        return QStringLiteral("%1 (%2)").arg(stem, opt.arguments.join(QLatin1Char(' ')));
+    if (!opt.type.isEmpty() && opt.type != QStringLiteral("default") && opt.type != QStringLiteral("none"))
+        return QStringLiteral("%1 (%2)").arg(stem, opt.type.toUpper());
+    return stem;
+}
 
-    int bestScore = -1;
-    QJsonObject best;
-    for (auto it = launchMap.begin(); it != launchMap.end(); ++it) {
-        if (!it.value().isObject())
-            continue;
-        const QJsonObject entry = it.value().toObject();
-        const int score = scoreSteamLaunchEntry(entry);
-        if (score > bestScore) {
-            bestScore = score;
-            best = entry;
-        }
+int appendUniqueOption(QVector<SteamLaunchOption>& options, const SteamLaunchOption& opt)
+{
+    for (int i = 0; i < options.size(); ++i) {
+        if (options[i].path == opt.path && options[i].arguments == opt.arguments
+            && options[i].workingDirectory == opt.workingDirectory)
+            return i;
     }
-    if (bestScore < 0)
-        return out;
-
-    const QString relExe = best.value(QStringLiteral("executable")).toString();
-    const QString relWork = best.value(QStringLiteral("workingdir")).toString();
-
-    QString absExe;
-    if (!relWork.trimmed().isEmpty()) {
-        absExe = resolveUnderInstall(installPath,
-                                     normalizeRelPath(relWork) + QLatin1Char('/')
-                                         + normalizeRelPath(relExe));
-    }
-    if (absExe.isEmpty())
-        absExe = resolveUnderInstall(installPath, relExe);
-    if (absExe.isEmpty())
-        return out;
-
-    out.path = absExe;
-    out.source = QStringLiteral("steam");
-    if (!relWork.trimmed().isEmpty()) {
-        const QString workAbs =
-            QFileInfo(QDir(installPath).filePath(normalizeRelPath(relWork))).absoluteFilePath();
-        if (QDir(workAbs).exists() && insideInstall(installPath, workAbs))
-            out.workingDirectory = workAbs;
-    }
-    if (out.workingDirectory.isEmpty())
-        out.workingDirectory = QFileInfo(absExe).absolutePath();
-
-    out.arguments = steamLaunchArguments(best.value(QStringLiteral("arguments")));
-    return out;
+    options.append(opt);
+    return options.size() - 1;
 }
 
 } // namespace
 
-ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString& appid)
+ResolvedLaunchExe defaultLaunch(const QVector<SteamLaunchOption>& options)
 {
-    return resolveInstallLaunch(installPath, appid, httpGetJsonBytes);
+    for (const auto& option : options) {
+        if (option.isDefault)
+            return {option.path, option.workingDirectory, option.arguments, option.source};
+    }
+    return {};
 }
 
 ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString& appid,
-                                       const SteamInfoGet& get)
+                                       const QString& depotOs)
 {
-    ResolvedLaunchExe out;
-    if (installPath.isEmpty() || !QDir(installPath).exists())
-        return out;
-
-    if (!appid.trimmed().isEmpty()) {
-        out = launchFromSteamApp(installPath, fetchSteamcmdApp(appid, get));
-        if (!out.path.isEmpty())
-            return out;
-    }
-
-    const QString path = findLaunchExeHeuristic(installPath);
-    if (!insideInstall(installPath, path) || isBannedLaunchExeName(QFileInfo(path).fileName()))
-        return {};
-    out.path = path;
-    out.workingDirectory = QFileInfo(path).absolutePath();
-    out.source = QStringLiteral("heuristic");
-    return out;
+    return resolveInstallLaunch(installPath, appid, httpGetJsonBytes, depotOs);
 }
 
-QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, const QString& appid)
+ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString& appid,
+                                       const SteamInfoGet& get, const QString& depotOs)
 {
-    return collectLaunchOptions(installPath, appid, httpGetJsonBytes);
+    return defaultLaunch(collectLaunchOptions(installPath, appid, get, depotOs));
 }
 
 QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, const QString& appid,
-                                               const SteamInfoGet& get)
+                                               const QString& depotOs)
+{
+    return collectLaunchOptions(installPath, appid, httpGetJsonBytes, depotOs);
+}
+
+QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, const QString& appid,
+                                               const SteamInfoGet& get, const QString& depotOs)
 {
     if (installPath.isEmpty() || !QDir(installPath).exists())
         return {};
 
+    const QString platform = launchPlatform(depotOs);
     if (!appid.trimmed().isEmpty()) {
         const QJsonObject app = fetchSteamcmdApp(appid, get);
         const QJsonObject launchMap =
@@ -261,7 +239,7 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
                     continue;
                 const QString optId = it.key();
                 const QJsonObject entry = it.value().toObject();
-                const int score = scoreSteamLaunchEntry(entry);
+                const int score = scoreSteamLaunchEntry(entry, platform);
                 if (score < 0)
                     continue;
 
@@ -295,35 +273,11 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
 
                 opt.arguments = steamLaunchArguments(entry.value(QStringLiteral("arguments")));
 
-                QString title = steamLaunchTitle(entry.value(QStringLiteral("description_loc")).toObject());
-                if (title.isEmpty())
-                    title = entry.value(QStringLiteral("description")).toString().trimmed();
-                if (title.isEmpty() || title.compare(QStringLiteral("launch"), Qt::CaseInsensitive) == 0
-                    || title.compare(QStringLiteral("play"), Qt::CaseInsensitive) == 0) {
-                    const QString stem = QFileInfo(absExe).completeBaseName();
-                    if (!opt.arguments.isEmpty())
-                        title = QStringLiteral("%1 (%2)").arg(stem, opt.arguments.join(QLatin1Char(' ')));
-                    else if (!opt.type.isEmpty() && opt.type != QStringLiteral("default") && opt.type != QStringLiteral("none"))
-                        title = QStringLiteral("%1 (%2)").arg(stem, opt.type.toUpper());
-                    else
-                        title = stem;
-                }
-                opt.title = title;
+                opt.title = optionTitle(entry, opt);
 
                 // The same command listed twice keeps its first title but its best score,
                 // so a duplicate marked "default" still makes it the default.
-                int index = -1;
-                for (int i = 0; i < options.size(); ++i) {
-                    if (options[i].path.compare(opt.path, Qt::CaseInsensitive) == 0
-                        && options[i].arguments == opt.arguments) {
-                        index = i;
-                        break;
-                    }
-                }
-                if (index < 0) {
-                    index = options.size();
-                    options.append(opt);
-                }
+                const int index = appendUniqueOption(options, opt);
                 if (score > bestScore) {
                     bestScore = score;
                     bestIndex = index;
@@ -340,10 +294,13 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
         }
     }
 
+    if (platform != QStringLiteral("windows"))
+        return {};
     const QString path = findLaunchExeHeuristic(installPath);
     if (insideInstall(installPath, path) && !isBannedLaunchExeName(QFileInfo(path).fileName())) {
         SteamLaunchOption opt;
         opt.id = QStringLiteral("default");
+        opt.source = QStringLiteral("heuristic");
         opt.title = QFileInfo(path).completeBaseName();
         opt.path = path;
         opt.workingDirectory = QFileInfo(path).absolutePath();

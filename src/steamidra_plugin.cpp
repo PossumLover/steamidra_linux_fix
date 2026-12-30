@@ -269,6 +269,17 @@ std::optional<arachnel::core::CatalogEntry> SteamidraPlugin::entryById(const QSt
             }
         }
     }
+    // Search releases the in-memory catalog. Preserve its version, size and
+    // upload date when opening a result, even if the store is offline.
+    if (!entry) {
+        const auto cached = loadCatalogEntriesFromFile(catalogCachePath());
+        for (const auto& e : cached) {
+            if (e.id == entryId || e.steamAppId == entryId) {
+                entry = e;
+                break;
+            }
+        }
+    }
     if (!entry) {
         QString appId = entryId;
         if (appId.startsWith(QStringLiteral("steam-")))
@@ -594,7 +605,9 @@ arachnel::core::LaunchInfo SteamidraPlugin::launchInfo(const arachnel::core::Lib
     if (const auto cached = markerLaunch(markerPath, true))
         return *cached;
 
-    const ResolvedLaunchExe resolved = resolveInstallLaunch(local.installPath, appId);
+    QFile marker(markerPath);
+    const auto os = readLaunchMarker(marker).value(QStringLiteral("depotOs")).toString();
+    const ResolvedLaunchExe resolved = resolveInstallLaunch(local.installPath, appId, os);
     if (!resolved.path.isEmpty()) {
         auto info = executableLaunch(resolved.path, resolved.workingDirectory, resolved.arguments);
         // Refresh marker so later launches skip the steamcmd round-trip.
@@ -620,7 +633,9 @@ QVector<arachnel::core::GameLaunchOption> SteamidraPlugin::launchOptions(
     if (!out.isEmpty())
         return out;
 
-    const auto steamOpts = collectLaunchOptions(local.installPath, launchAppId(local));
+    QFile marker(markerPath);
+    const auto os = readLaunchMarker(marker).value(QStringLiteral("depotOs")).toString();
+    const auto steamOpts = collectLaunchOptions(local.installPath, launchAppId(local), os);
     for (const auto& opt : steamOpts) {
         out.append(GameLaunchOption{.id = opt.id,
                                     .title = opt.title,

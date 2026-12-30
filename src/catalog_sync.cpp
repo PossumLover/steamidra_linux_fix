@@ -140,21 +140,23 @@ RelayDlcPayload fetchRelayDlcs(const PluginSettings& settings, const QString& ap
     return out;
 }
 
+QString positiveAppId(const QJsonValue& value)
+{
+    const qint64 id = value.isDouble() ? value.toInteger() : value.toString().toLongLong();
+    return id > 0 && id <= 0xffffffffLL ? QString::number(id) : QString();
+}
+
 QJsonObject normalizeCatalogGame(const QJsonObject& raw)
 {
-    QString appid = raw.value(QStringLiteral("steamAppId")).toString();
+    QString appid = positiveAppId(raw.value(QStringLiteral("steamAppId")));
     if (appid.isEmpty())
-        appid = QString::number(raw.value(QStringLiteral("steamAppId")).toInt());
-    if (appid.isEmpty())
-        appid = raw.value(QStringLiteral("appid")).toString();
+        appid = positiveAppId(raw.value(QStringLiteral("appid")));
     if (appid.isEmpty()) {
         const QString entryId = raw.value(QStringLiteral("id")).toString();
         if (entryId.startsWith(QStringLiteral("steam-")))
-            appid = entryId.mid(6);
+            appid = positiveAppId(entryId.mid(6));
     }
-    bool okDigit = false;
-    appid.toLongLong(&okDigit);
-    if (!okDigit)
+    if (appid.isEmpty())
         return {};
     if (raw.contains(QStringLiteral("hasManifest")) && !raw.value(QStringLiteral("hasManifest")).toBool(true))
         return {};

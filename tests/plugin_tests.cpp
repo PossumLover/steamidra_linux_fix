@@ -230,6 +230,28 @@ private slots:
         QCOMPARE(file.readAll(), QByteArray("new"));
     }
 
+    void catalogAppIdFallbacks()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QDir root(temp.path());
+        QVERIFY(writeFile(root, u"catalog.json"_s, R"([
+            {"appid":123,"title":"Numeric"},
+            {"appid":"456","title":"String"},
+            {"id":"steam-789","title":"From ID"},
+            {"steamAppId":4000000000,"title":"Large"},
+            {"steamAppId":0,"title":"Zero"},
+            {"steamAppId":-1,"title":"Negative"},
+            {"steamAppId":4294967296,"title":"Overflow"},
+            {"title":"Missing"}
+        ])"));
+        QStringList ids;
+        for (const auto& entry : loadCatalogEntriesFromFile(root.filePath(u"catalog.json"_s)))
+            ids.append(entry.steamAppId);
+        ids.sort();
+        QCOMPARE(ids, (QStringList{u"123"_s, u"4000000000"_s, u"456"_s, u"789"_s}));
+    }
+
     void smallCatalogSurvivesOfflineRefresh()
     {
         QTemporaryDir dir;
@@ -291,6 +313,8 @@ private slots:
     void ownedDownloadResult_data();
     void ownedDownloadResult();
     void collectLaunchMetadata();
+    void missingDefaultLaunch();
+    void catalogDetailAfterSearch();
     void collectLaunchHeuristic();
     void embedOnlineFixGuards();
     void embedOnlineFixRedpoint();
@@ -726,13 +750,14 @@ void PluginTests::installPipeline()
             zip += manifestZip().replace("101_42.manifest", "300_77.manifest");
         return zip;
     };
+    const QString gamePath = force ? u"bin/Game"_s : u"bin/Game.exe"_s;
     const auto info = [&](const QString& url, int, const auto&, QString*) {
         requests.append(url);
         QJsonObject app{{u"depots"_s, QJsonObject{
             {u"101"_s, QJsonObject{{u"config"_s, QJsonObject{{u"oslist"_s, u"windows,linux"_s}}}}},
             {u"300"_s, QJsonObject{{u"config"_s, QJsonObject{{u"oslist"_s, u"linux"_s}}}}}}}};
         if (executable) {
-            auto entry = launchEntry(u"bin/Game.exe"_s, u"default"_s, u"windows"_s);
+            auto entry = launchEntry(gamePath, u"default"_s, force ? u"linux"_s : u"windows"_s);
             entry.insert(u"arguments"_s, u"--mode test"_s);
             app.insert(u"config"_s, QJsonObject{{u"launch"_s, QJsonObject{{u"0"_s, entry}}}});
         }
@@ -751,7 +776,7 @@ void PluginTests::installPipeline()
             manifestNames.append(QFileInfo(QString::fromUtf8(req->depots[i].manifest_path)).fileName());
         }
         if (executable)
-            madeExe = writeFile(install, u"bin/Game.exe"_s);
+            madeExe = writeFile(install, gamePath);
         return DEPOTKIT_OK;
     };
     QStringList progress;
@@ -778,7 +803,7 @@ void PluginTests::installPipeline()
     QCOMPARE(progress.mid(0, 4), (QStringList{u"Getting game info…"_s, u"Relay (lua)…"_s,
                                             u"Relay (manifest)…"_s,
                                             force ? u"Updating…"_s : u"Downloading..."_s}));
-    QVERIFY(!cleanup); // No usable manifest inventory from the fake download.
+    QCOMPARE(cleanup, !cancel); // Finalization also commits without a usable inventory.
     QVERIFY(!install.exists(markerName));
     if (cancel) {
         QVERIFY(!result.ok);
@@ -800,14 +825,14 @@ void PluginTests::installPipeline()
     QCOMPARE(depotIds, (force ? QList<uint32_t>{101, 300} : QList<uint32_t>{101}));
     QCOMPARE(manifestNames, (force ? QStringList{u"101_42.manifest"_s, u"300_77.manifest"_s}
                                    : QStringList{u"101_42.manifest"_s}));
-    QCOMPARE(requests.mid(3), (QStringList{steamUrl, steamUrl}));
+    QCOMPARE(requests.mid(3), QStringList{steamUrl});
     QCOMPARE(progress.mid(4), (QStringList{
         force ? u"Steam CDN · 2 depot(s)…"_s : u"Steam CDN · 1 depot(s)…"_s, u"Installed"_s}));
     QCOMPARE(finalStatus, u"completed"_s);
     QCOMPARE(finalPercent, 100);
     if (executable) {
         QCOMPARE(result.launch.value(u"type"_s).toString(), u"exe"_s);
-        QCOMPARE(result.launch.value(u"path"_s).toString(), install.filePath(u"bin/Game.exe"_s));
+        QCOMPARE(result.launch.value(u"path"_s).toString(), install.filePath(gamePath));
         QCOMPARE(result.launch.value(u"workingDirectory"_s).toString(), install.filePath(u"bin"_s));
         QCOMPARE(result.launch.value(u"arguments"_s).toArray(), (QJsonArray{u"--mode"_s, u"test"_s}));
         QCOMPARE(result.launch.value(u"source"_s).toString(), u"steam"_s);
@@ -833,7 +858,7 @@ void PluginTests::installPipeline()
     if (executable) {
         QCOMPARE(marker.value(u"launchOptions"_s).toArray(), (QJsonArray{QJsonObject{
             {u"id"_s, u"0"_s}, {u"title"_s, u"Game (--mode test)"_s},
-            {u"path"_s, install.filePath(u"bin/Game.exe"_s)},
+            {u"path"_s, install.filePath(gamePath)},
             {u"workingDirectory"_s, install.filePath(u"bin"_s)},
             {u"arguments"_s, QJsonArray{u"--mode"_s, u"test"_s}}, {u"type"_s, u"default"_s},
             {u"isDefault"_s, true}}}));
@@ -1077,6 +1102,44 @@ void PluginTests::ownedDownloadResult()
         QCOMPARE(result.success, error.isEmpty());
         QCOMPARE(result.installPath, error.isEmpty() ? (pipePath ? output : target) : QString());
     }
+}
+
+void PluginTests::catalogDetailAfterSearch()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(writeFile(root, u"settings.json"_s,
+                      R"({"manifestCatalogUrl":"","relayBaseUrl":"offline:disabled"})"));
+    QVERIFY(writeFile(root, u"games-manifest-catalog.json"_s,
+                      R"({"games":[{"id":"steam-100","steamAppId":"100","title":"Fixture","version":"test-build","hasManifest":true}]})"));
+    SteamidraPlugin plugin(root.path(), {}, root.filePath(u"settings.json"_s));
+    const auto hits = plugin.search(u"Fixture"_s);
+    QCOMPARE(hits.size(), 1);
+    const auto entry = plugin.entryById(hits.first().id);
+    QVERIFY(entry.has_value());
+    QCOMPARE(entry->version, u"test-build"_s);
+}
+
+void PluginTests::missingDefaultLaunch()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    QVERIFY(writeFile(root, u"bin/Game.exe"_s));
+    auto alternative = launchEntry(u"Game.exe"_s, u"option"_s, u"windows"_s);
+    alternative.insert(u"arguments"_s, u"--safe"_s);
+    alternative.insert(u"workingdir"_s, u"bin"_s);
+    const QJsonObject launch{{u"0"_s, launchEntry(u"missing.exe"_s, u"default"_s)},
+                             {u"1"_s, alternative}};
+    const auto get = [&](const QString&, int, const auto&, QString*) {
+        return steamInfo({{u"config"_s, QJsonObject{{u"launch"_s, launch}}}});
+    };
+    const auto selected = resolveInstallLaunch(root.path(), u"100"_s, get);
+    QCOMPARE(selected.source, u"steam"_s);
+    QCOMPARE(selected.workingDirectory, root.filePath(u"bin"_s));
+    QCOMPARE(selected.arguments, QStringList{u"--safe"_s});
+    QVERIFY(resolveInstallLaunch(root.path(), u"100"_s, get, u"linux"_s).path.isEmpty());
 }
 
 void PluginTests::collectLaunchMetadata()
@@ -1892,12 +1955,12 @@ void PluginTests::depotkitOsFallbackAndInvalidId()
             ids.append(req->depots[i].depot_id);
         return DEPOTKIT_OK;
     };
-    // When no depot matches the wanted OS, every depot is downloaded: on Linux that is
-    // the Windows build, which runs under Proton.
-    QTest::ignoreMessage(QtWarningMsg, "[steamidra] keeping file inventory: incomplete depot download");
-    QVERIFY(runDepotkit(u"100"_s, parsed, staging.path(), staging.path(), u"osx"_s,
-                        true, {}, {}, nullptr, download).isEmpty());
-    QCOMPARE(ids, QList<uint32_t>{101});
+    // Neither an incompatible build nor a partially encodable request may start.
+    for (const auto& os : {u"osx"_s, u"windows"_s}) {
+        QVERIFY_EXCEPTION_THROWN(runDepotkit(u"100"_s, parsed, staging.path(), staging.path(),
+                                            os, true, {}, {}, nullptr, download), std::runtime_error);
+        QVERIFY(ids.isEmpty());
+    }
 }
 
 void PluginTests::depotkitStopsBeforeDownload()

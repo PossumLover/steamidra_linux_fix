@@ -785,12 +785,12 @@ std::vector<DepotCandidate> matchDepotCandidates(const std::vector<DepotCandidat
                               << parsed.depotOsList.value(c.depotId) << "wantOs" << wantOsName;
             continue;
         }
-        if (c.plat == 0 || (c.plat & wantFlags))
+        if (!parsed.depotOsList.value(c.depotId).isEmpty() || c.plat == 0 || (c.plat & wantFlags))
             matched.push_back(c);
     }
-    // If nothing matched the OS hint (weird manifests), fall back to all with files.
+    // Never silently install another platform's build.
     if (matched.empty())
-        matched = cands;
+        throw std::runtime_error("No downloadable depots match the selected platform.");
     // Do not prefer "exclusive" OS matches. That dropped Isaac DLC depots whose
     // platform hint is multi-bit or unknown while base 250902 is exclusive windows.
     return matched;
@@ -953,18 +953,8 @@ bool downloadAndDetectSkippedDepots(
     return bridge.skippedDepot;
 }
 
-bool hasCompleteDepotkitDownload(const QStringList& depotIds, const QStringList& matchedIds,
-                                 const LuaParsed& parsed, const QString& wantOsName,
-                                 bool skippedDepot, size_t heldCount, size_t matchedCount)
+void requireCompleteDownload(bool skippedDepot)
 {
-    // Explicitly excluded OS depots are outside the request. A missing or
-    // unmatchable depot for the selected OS makes the inventory incomplete.
-    for (const QString& depotId : depotIds) {
-        if (!steamSaysOtherOs(parsed, depotId, wantOsName) && !matchedIds.contains(depotId)) {
-            qWarning().noquote() << "[steamidra] keeping file inventory: skipped depot" << depotId;
-            return false;
-        }
-    }
     // depotkit skips a depot whose manifest it cannot load and still returns OK once any
     // other depot loaded: the install now mixes builds, so it must not count as done.
     if (skippedDepot) {
@@ -973,11 +963,6 @@ bool hasCompleteDepotkitDownload(const QStringList& depotIds, const QStringList&
             "Part of this game could not be downloaded (a depot's file list was unreadable). "
             "Try again later, then run Verify files.");
     }
-    if (heldCount != matchedCount) {
-        qWarning() << "[steamidra] keeping file inventory: incomplete depot download";
-        return false;
-    }
-    return true;
 }
 
 bool listDownloadedDepots(const std::vector<depotkit_depot>& depots,
@@ -1061,19 +1046,19 @@ QJsonObject runDepotkit(const QString& appid, const LuaParsed& parsed, const QSt
                                : wantFlags == 4u ? QStringLiteral("macos")
                                                  : QStringLiteral("windows");
     const auto matched = matchDepotCandidates(cands, parsed, wantFlags, wantOsName);
-    requireAvailableDepots(depotIds, cands, parsed, wantOsName);
+    requireAvailableDepots(depotIds, matched, parsed, wantOsName);
     const QStringList matchedIds = logMatchedDepots(matched, depotOs, cands.size());
 
     const auto held = encodeDepotArguments(matched);
+    if (held.size() != matched.size())
+        throw std::runtime_error("Invalid depot ID in download request.");
     const auto depots = borrowDepotArguments(held);
     const QByteArray installDir = encodeInstallDirectory(dest);
     const depotkit_request req = buildDepotkitRequest(appid, depots, installDir);
     (void)forceUpdate;
     const bool skippedDepot =
         downloadAndDetectSkippedDepots(req, onProgress, shouldCancel, externalCtrl, download);
-    if (!hasCompleteDepotkitDownload(depotIds, matchedIds, parsed, wantOsName, skippedDepot,
-                                     held.size(), matched.size()))
-        return {};
+    requireCompleteDownload(skippedDepot);
 
     QJsonArray inventoryDepots;
     if (!listDownloadedDepots(depots, shouldCancel, inventoryDepots))
@@ -2051,6 +2036,10 @@ bool installAddonZip(const QString& zipPath, const QString& destPath, QString* e
             *errorOut = QStringLiteral("Game install path missing");
         return false;
     }
+    // Keep validation, replacement and any rollback in the same transaction
+    // as other writers to this install.
+    const auto mutex = installMutex(destPath);
+    QMutexLocker installLock(mutex.data());
     if (zipPath.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive)) {
         if (!installStagedAddon(zipPath, QDir(destPath))) {
             if (errorOut)
@@ -2124,10 +2113,21 @@ void reconcileDownloadedFiles(const QString& installPath, const QJsonObject& inv
         if ((shouldCancel && shouldCancel()) || (ctrl && depotkit_is_cancelled(ctrl)))
             throw std::runtime_error("Cancelled");
     };
+    bool finalizing = false;
+    const auto beginFinalization = [&]() {
+        finalizing = !beginCleanup || beginCleanup();
+        return finalizing;
+    };
     checkCancelled();
     if (!inventory.isEmpty())
-        reconcileInventory(installPath, inventory, checkCancelled, beginCleanup);
-    checkCancelled();
+        reconcileInventory(installPath, inventory, checkCancelled, beginFinalization);
+    // Inventory may be unavailable or reconciliation may return early. The
+    // remaining install writes still need the same cancellation boundary.
+    if (!finalizing) {
+        checkCancelled();
+        if (!beginFinalization())
+            throw std::runtime_error("Cancelled");
+    }
 }
 
 OnlineFixResult embedInstallOnlineFix(
@@ -2163,13 +2163,15 @@ QJsonObject installLaunchPayload(const ResolvedLaunchExe& resolved, const QStrin
     return launch;
 }
 
-void writeInstallMarker(const QString& installPath, const QString& appid, const QJsonObject& launch,
+void writeInstallMarker(const QString& installPath, const QString& appid, const QString& depotOs,
+                        const QJsonObject& launch,
                         const QVector<SteamLaunchOption>& options, const QSet<QString>& selectedDlc,
                         const QMap<QString, QString>& manifests, const OnlineFixResult& fix,
                         QJsonObject& onlineFix)
 {
     QFile marker(installPath + QStringLiteral("/.arachnel-steamidra"));
     QJsonObject payload{{QStringLiteral("appid"), appid},
+                        {QStringLiteral("depotOs"), depotOs},
                         {QStringLiteral("mode"), QStringLiteral("depotkit")},
                         {QStringLiteral("launch"), launch}};
     if (!options.isEmpty()) {
@@ -2317,10 +2319,9 @@ InstallPipelineResult runInstallPipeline(
 
         const OnlineFixResult fix =
             embedInstallOnlineFix(installPath, app, pluginRoot, settings, downloadAllDlc, onProgress);
-        const ResolvedLaunchExe resolved = resolveInstallLaunch(installPath, app, services.steamInfoGet);
-        const auto options = collectLaunchOptions(installPath, app, services.steamInfoGet);
-        const QJsonObject launch = installLaunchPayload(resolved, app);
-        writeInstallMarker(installPath, app, launch, options, selectedDlc, parsed.manifests, fix,
+        const auto options = collectLaunchOptions(installPath, app, services.steamInfoGet, depotOs);
+        const QJsonObject launch = installLaunchPayload(defaultLaunch(options), app);
+        writeInstallMarker(installPath, app, depotOs, launch, options, selectedDlc, parsed.manifests, fix,
                            result.onlineFix);
 
         qInfo().noquote() << "[steamidra] installed" << app << "force" << force

@@ -27,7 +27,7 @@ python tools/build_manifest_catalog.py --incremental --steam-dates --verbose
 python tools/build_manifest_catalog.py --steam-dates --verbose
 ```
 
-GitHub Actions: [`catalog.yml`](.github/workflows/catalog.yml) runs daily at 04:00 UTC (or **Actions → Catalog → Run workflow**) and commits the refreshed catalog to `master`. Optional repository secret: `HUBCAP_API_KEY`.
+GitHub Actions: [`catalog.yml`](.github/workflows/catalog.yml) runs daily at 04:00 UTC and commits the refreshed catalog to `master`. It checks new entries Monday through Saturday and rechecks existing entries on Sundays. Manual runs are available under **Actions → Catalog → Run workflow**. Optional repository secret: `HUBCAP_API_KEY`.
 
 ## Release
 
@@ -82,7 +82,7 @@ export DEPOTKIT_DIR=~/path/to/depotkit
 | Key | Meaning |
 |-----|---------|
 | `preferMode` | Legacy; ignored. |
-| `depotOs` | `windows` (default) / `linux` / `macos` - which platform depots to keep. |
+| `depotOs` | `windows` (default, including Proton) / `linux` / `macos`. Selects the build and Steam launch options. If no depots match, installation stops. |
 | `libraryFolder` | Fallback install root if `--target` is omitted (never Steam `steamapps/common`) |
 | `includeDlc` | Also download DLC depots (default `false`) |
 | `hubcapApiKey` | Optional Hubcap `smm…` key for richer library dates |

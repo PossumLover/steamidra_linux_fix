@@ -6,7 +6,8 @@ name: Catalog
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    - cron: '0 4 * * 1-6'
+    - cron: '0 4 * * 0' # Recheck existing mirror entries on Sundays.
   workflow_dispatch:
     inputs:
       full_rebuild:
@@ -45,7 +46,7 @@ jobs:
       - name: Rebuild catalog
         env:
           HUBCAP_API_KEY: ${{ secrets.HUBCAP_API_KEY }}
-          FULL: ${{ github.event.inputs.full_rebuild }}
+          FULL: ${{ inputs.full_rebuild || github.event.schedule == '0 4 * * 0' }}
         run: |
           if [[ "${FULL}" == "true" ]]; then
             python tools/build_manifest_catalog.py --steam-dates --workers 32 --verbose
