@@ -15,7 +15,8 @@ RELEASE_TAG="${RELEASE_TAG:-${CI_COMMIT_TAG:-}}"
 [[ -z "${RELEASE_TAG}" ]] || python3 scripts/ci/set_plugin_version.py "${RELEASE_TAG}"
 
 if [[ ! -f "${SDK_DIR}/cmake/ArachnelPluginSdk.cmake" ]]; then
-  rm -rf "${SDK_DIR}"
+  [[ -z "${ARACHNEL_SDK_DIR:-}" ]] \
+    || { echo "SDK not found in ARACHNEL_SDK_DIR=${SDK_DIR}" >&2; exit 1; }
   git clone --depth 1 --branch "${ARACHNEL_SDK_REF}" \
     "${ARACHNEL_SDK_GIT_URL:-https://github.com/BadKiko/Arachnel.git}" "${SDK_DIR}"
 fi

@@ -1342,33 +1342,14 @@ StalePathType staleFileStamp(const QDir& root, const QString& relativePath, Stal
     return StalePathType::Other;
 }
 
-/*
- * True for a steam_appid.txt whose directories are not protected. The plugin writes
- * that name only beside the Windows game's own files, so one inside another OS's .app
- * bundle is that build's (Dimhaven kept two from an older install) and may go with it.
- */
-bool isUnprotectedAppIdFile(const QString& path)
-{
-    const qsizetype slash = path.lastIndexOf(QLatin1Char('/'));
-    // Ask about an ordinary file in the same directory: a protected directory such as
-    // Saved protects what is inside it, not itself.
-    return slash > 0
-           && path.mid(slash + 1).compare(QStringLiteral("steam_appid.txt"), Qt::CaseInsensitive) == 0
-           && !isProtectedInventoryPath(path.left(slash + 1) + QStringLiteral("file"));
-}
-
 /** What one other-OS cleanup may remove, collected before anything is touched. */
 struct OtherOsLeftovers {
     QSet<QString> shipped;
     QStringList files;
     QStringList dirs;
     QSet<QString> seen;
-    // A listed file is removed only at a size another OS's depot gives it (two such
-    // depots can ship one path at different sizes): a file of the user's own stays.
-    // Keyed by the exact spelling: a case-sensitive file system can hold both.
-    QHash<QString, QSet<qint64>> listedSizes;
-    // A bundle's own steam_appid.txt, allowed under a protected name (see below).
-    QSet<QString> bundleAppIdFiles;
+    // Different depots can ship different bytes at the same exact path.
+    QHash<QString, QMultiHash<qint64, QByteArray>> listed;
 
     bool isNew(const QString& path, bool protectedPath)
     {
@@ -1397,9 +1378,9 @@ void collectListedLeftovers(const QJsonArray& otherOsFiles, OtherOsLeftovers& le
         const QString path = entry.value(QStringLiteral("path")).toString();
         const bool dir = entry.value(QStringLiteral("dir")).toBool();
         const qint64 size = entry.value(QStringLiteral("size")).toInteger(-1);
-        if (const auto listed = leftovers.listedSizes.find(path);
-            !dir && listed != leftovers.listedSizes.end()) {
-            listed->insert(size);
+        const auto hash = entry.value(QStringLiteral("sha1")).toString().toLatin1();
+        if (!dir && leftovers.listed.contains(path)) {
+            leftovers.listed[path].insert(size, hash);
             continue;
         }
         if (!leftovers.isNew(path, isProtectedInventoryPath(path)))
@@ -1407,42 +1388,8 @@ void collectListedLeftovers(const QJsonArray& otherOsFiles, OtherOsLeftovers& le
         if (dir) {
             leftovers.dirs.append(path);
         } else {
-            leftovers.listedSizes[path].insert(size);
+            leftovers.listed[path].insert(size, hash);
             leftovers.files.append(path);
-        }
-    }
-}
-
-/**
- * A macOS .app bundle only the other OS ships is that OS's program, whole. Files an
- * older build put in it are not in today's manifest (Valheim kept three DLLs), and
- * Sprout flags any .app it finds, so empty the bundle rather than just today's files.
- * Every file still goes through the removal checks.
- */
-void collectBundleLeftovers(const QDir& root, OtherOsLeftovers& leftovers,
-                            const std::function<void()>& checkCancelled)
-{
-    int budget = 50000;
-    for (const QString& dir : QStringList(leftovers.dirs)) {
-        if (!dir.endsWith(QStringLiteral(".app"), Qt::CaseInsensitive))
-            continue;
-        StaleFileStamp stamp;
-        if (staleFileStamp(root, dir, stamp) != StalePathType::Directory)
-            continue;
-        QDirIterator it(root.filePath(dir), QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot
-                                                | QDir::Hidden | QDir::System | QDir::NoSymLinks,
-                        QDirIterator::Subdirectories);
-        while (budget > 0 && it.hasNext()) {
-            checkCancelled();
-            --budget;
-            const QString path = root.relativeFilePath(it.next());
-            const bool isDir = it.fileInfo().isDir();
-            const bool appIdFile = !isDir && isUnprotectedAppIdFile(path);
-            if (!leftovers.isNew(path, isProtectedInventoryPath(path) && !appIdFile))
-                continue;
-            if (appIdFile)
-                leftovers.bundleAppIdFiles.insert(path.toCaseFolded());
-            (isDir ? leftovers.dirs : leftovers.files).append(path);
         }
     }
 }
@@ -1477,7 +1424,7 @@ public:
         return true;
     }
 
-    bool allows(const QString& absolutePath, bool bundleAppIdFile) const
+    bool allows(const QString& absolutePath) const
     {
         bool missing = false;
         const QString resolved = resolvedWindowsPath(absolutePath, missing);
@@ -1486,8 +1433,7 @@ public:
         if (resolved.isEmpty() || !normalized.startsWith(m_root, Qt::CaseInsensitive)
             || m_aliases.contains(resolved.toCaseFolded()))
             return false;
-        return !isProtectedInventoryPath(resolvedPath)
-               || (bundleAppIdFile && isUnprotectedAppIdFile(resolvedPath));
+        return !isProtectedInventoryPath(resolvedPath);
     }
 
 private:
@@ -1499,24 +1445,41 @@ private:
 class ShippedAliasGuard {
 public:
     bool load(const QDir&, const QJsonArray&, const std::function<void()>&) { return true; }
-    bool allows(const QString&, bool) const { return true; }
+    bool allows(const QString&) const { return true; }
 };
 #endif
 
 void removeLeftoverFile(const QDir& root, const QString& path, const OtherOsLeftovers& leftovers,
-                        const ShippedAliasGuard& aliases)
+                        const ShippedAliasGuard& aliases, const std::function<void()>& checkCancelled,
+                        const std::function<bool()>& rootStillSafe)
 {
     StaleFileStamp stamp;
     // Regular files only, reached through real directories (no links on the way).
     if (staleFileStamp(root, path, stamp) != StalePathType::Regular)
         return;
-    if (const auto listed = leftovers.listedSizes.constFind(path);
-        listed != leftovers.listedSizes.cend() && !listed->contains(stamp.size))
+    const auto hashes = leftovers.listed.value(path).values(stamp.size);
+    if (hashes.isEmpty())
         return;
     const QString absolutePath = root.filePath(path);
-    if (!aliases.allows(absolutePath, leftovers.bundleAppIdFiles.contains(path.toCaseFolded())))
+    if (!aliases.allows(absolutePath))
         return;
     QFile file(absolutePath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    while (!file.atEnd()) {
+        checkCancelled();
+        const auto chunk = file.read(256 * 1024);
+        if (chunk.isEmpty())
+            return;
+        hash.addData(chunk);
+    }
+    StaleFileStamp checked;
+    if (file.error() != QFileDevice::NoError || file.pos() != stamp.size
+        || !hashes.contains(hash.result().toHex()) || !rootStillSafe()
+        || staleFileStamp(root, path, checked) != StalePathType::Regular || !(checked == stamp)
+        || !aliases.allows(absolutePath))
+        return;
     if (file.remove())
         qInfo().noquote() << "[steamidra] removed other-OS file" << absolutePath;
     else
@@ -1548,9 +1511,7 @@ void sortDeepestFirst(QStringList& dirs)
  * Remove what another OS's depot left in this install: files at paths only that depot
  * ships, then the directories it ships once they are empty (a macOS .app bundle).
  *
- * Unlike a stale file, the bytes are not checked against the manifest: the leftover is
- * usually from an older build of that depot, and no file the selected depots ship (or
- * that the user keeps under a protected path) is ever touched. Paths are compared
+ * Keep unlisted and modified files, including inside .app bundles. Paths are compared
  * case-folded on every host, so a case-insensitive Linux mount cannot lose a shipped
  * file under another spelling.
  */
@@ -1565,7 +1526,6 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
     collectListedLeftovers(otherOsFiles, leftovers);
     if (leftovers.files.isEmpty() && leftovers.dirs.isEmpty())
         return;
-    collectBundleLeftovers(root, leftovers, checkCancelled);
 
     ShippedAliasGuard aliases;
     if (!aliases.load(root, depots, checkCancelled))
@@ -1574,7 +1534,7 @@ void removeOtherOsLeftovers(const QDir& root, const QJsonArray& otherOsFiles,
         checkCancelled();
         if (!rootStillSafe())
             return;
-        removeLeftoverFile(root, path, leftovers, aliases);
+        removeLeftoverFile(root, path, leftovers, aliases, checkCancelled, rootStillSafe);
     }
 
     sortDeepestFirst(leftovers.dirs);
@@ -2055,8 +2015,18 @@ bool installAddonZip(const QString& zipPath, const QString& destPath, QString* e
         return true;
     }
     const QString destFile = destPath + QLatin1Char('/') + QFileInfo(zipPath).fileName();
-    QFile::remove(destFile);
-    if (!QFile::copy(zipPath, destFile)) {
+    if (QFileInfo(zipPath).isFile() && QFileInfo(zipPath) == QFileInfo(destFile))
+        return true;
+    QFile source(zipPath);
+    QSaveFile output(destFile);
+    bool ok = QFileInfo(zipPath).isFile() && !isLinkOrReparsePoint(QFileInfo(destFile))
+              && source.open(QIODevice::ReadOnly) && output.open(QIODevice::WriteOnly);
+    while (ok && !source.atEnd()) {
+        const auto chunk = source.read(256 * 1024);
+        ok = !chunk.isEmpty() && output.write(chunk) == chunk.size();
+    }
+    if (!ok || source.error() != QFileDevice::NoError || source.pos() != source.size()
+        || !output.commit()) {
         if (errorOut)
             *errorOut = QStringLiteral("Failed to copy add-on file");
         return false;
@@ -2087,7 +2057,7 @@ QString installDestination(const QString& targetPath, const PluginSettings& sett
     if (!path.isEmpty())
         return path;
     if (!settings.libraryFolder.isEmpty())
-        return settings.libraryFolder + QLatin1Char('/') + installdir;
+        return settings.libraryFolder + QStringLiteral("/%1-%2").arg(appid, installdir);
     const QString base = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
                          + QStringLiteral("/ArachnelGames");
     return base + QStringLiteral("/%1-%2").arg(appid, installdir);
@@ -2229,8 +2199,8 @@ InstallPipelineResult runInstallPipeline(
     InstallPipelineResult result;
     try {
         const QString app = appid.trimmed();
-        if (app.isEmpty())
-            throw std::runtime_error("Missing Steam App ID");
+        if (!QRegularExpression(QStringLiteral("\\A[0-9]+\\z")).match(app).hasMatch())
+            throw std::runtime_error("Invalid Steam App ID");
         const QStringList addons = trimmedAddonIds(selectedAddonIds);
 
         const QString steam = findSteamPath(settings);
@@ -2269,6 +2239,21 @@ InstallPipelineResult runInstallPipeline(
         QDir().mkpath(installPath);
         const auto mutex = installMutex(installPath);
         QMutexLocker installLock(mutex.data());
+        const QDir destination(installPath);
+        QJsonArray previous, pending;
+        if (!readPreviousInventory(destination.filePath(QStringLiteral(".arachnel-steamidra-files")),
+                                   app, previous, pending))
+            throw std::runtime_error("Invalid or conflicting install inventory");
+        QFile marker(destination.filePath(QStringLiteral(".arachnel-steamidra")));
+        if (QFileInfo(marker).isFile()) {
+            if (!marker.open(QIODevice::ReadOnly))
+                throw std::runtime_error("Cannot read install marker");
+            const QString owner = QJsonDocument::fromJson(marker.readAll()).object()
+                                      .value(QStringLiteral("appid")).toVariant().toString();
+            marker.close();
+            if (!owner.isEmpty() && owner != app)
+                throw std::runtime_error("Install folder belongs to another game");
+        }
         const auto runDownload = [&]() {
             return runDepotkit(app, parsed, installPath, staging.path(), depotOs, force,
                                onProgress, shouldCancel, downloadCtrl, services.download);

@@ -155,6 +155,28 @@ class PluginTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void standaloneAddonReplacement()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir root(temp.path());
+        QVERIFY(writeFile(root, u"game/mod.dat"_s, "old"));
+        const auto game = root.filePath(u"game"_s);
+        const auto path = root.filePath(u"game/mod.dat"_s);
+        QVERIFY(installAddonZip(path, game, nullptr));
+        QVERIFY(QFileInfo::exists(path));
+        QVERIFY(root.mkpath(u"broken/mod.dat"_s));
+        QVERIFY(!installAddonZip(root.filePath(u"broken/mod.dat"_s), game, nullptr));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), QByteArray("old"));
+        file.close();
+        QVERIFY(writeFile(root, u"mod.dat"_s, "new"));
+        QVERIFY(installAddonZip(root.filePath(u"mod.dat"_s), game, nullptr));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), QByteArray("new"));
+    }
+
     void smallCatalogSurvivesOfflineRefresh()
     {
         QTemporaryDir dir;
@@ -273,10 +295,10 @@ void PluginTests::otherOsCleanup()
     removeOtherOsLeftovers(root, files, depots, [] { return true; }, [] {});
     for (const QString& path : kept)
         QVERIFY2(root.exists(path), qPrintable(path));
-    // Bytes are not compared: a leftover is usually from an older build of that depot.
-    QVERIFY(!root.exists(u"other.dat"_s));
+    QVERIFY(root.exists(u"other.dat"_s)); // same size, different bytes
     QVERIFY(!root.exists(u"duplicate.dat"_s));
-    QVERIFY(!root.exists(u"Old.app"_s));
+    QVERIFY(root.exists(u"Old.app/Contents/bin/old-build"_s));
+    QVERIFY(root.exists(u"Old.app/Contents/steam_appid.txt"_s));
     QVERIFY(!root.exists(u"empty"_s));
     QVERIFY(parent.exists(u"outside"_s));
 }
@@ -290,14 +312,14 @@ void PluginTests::otherOsStopsBeforeNextRemoval()
     QVERIFY(writeFile(root, u"second"_s));
     int checks = 0;
     int safetyChecks = 0;
-    const auto safe = [&] { return ++safetyChecks == 1; };
+    const auto safe = [&] { return ++safetyChecks <= 2; };
     const auto cancel = [&] { ++checks; };
     removeOtherOsLeftovers(root, {}, {}, safe, cancel);
     QCOMPARE(checks, 0);
     QCOMPARE(safetyChecks, 0);
     removeOtherOsLeftovers(root, {fileEntry(u"first"_s), fileEntry(u"second"_s)}, {}, safe, cancel);
-    QCOMPARE(checks, 2);
-    QCOMPARE(safetyChecks, 2);
+    QCOMPARE(checks, 3);
+    QCOMPARE(safetyChecks, 3);
     QVERIFY(!root.exists(u"first"_s));
     QVERIFY(root.exists(u"second"_s));
     QVERIFY_EXCEPTION_THROWN(
@@ -329,8 +351,8 @@ void PluginTests::otherOsBundleKeepsShippedAndProtected()
     removeOtherOsLeftovers(root, files, depots, [] { return true; }, [] {});
     for (const QString& path : kept)
         QVERIFY2(root.exists(path), qPrintable(path));
-    QVERIFY(!root.exists(u"Mixed.app/Contents/old.dll"_s));
-    QVERIFY(!root.exists(u"Mixed.app/Contents/MacOS"_s));
+    QVERIFY(root.exists(u"Mixed.app/Contents/old.dll"_s));
+    QVERIFY(root.exists(u"Mixed.app/Contents/MacOS/game"_s));
     QVERIFY(!root.exists(u"Plain/listed.bin"_s));
     // Only a .app is emptied whole: another listed directory keeps unlisted files.
     QVERIFY(root.exists(u"Plain/unlisted.bin"_s));
@@ -614,7 +636,7 @@ void PluginTests::installPipeline()
     settings.depotOs = force ? u" LiNuX "_s : u" AuTo "_s;
     settings.autoEmbedOnlineFix = false;
     settings.includeDlc = false;
-    const QDir install(root.filePath(force ? u"explicit/game"_s : u"library/Test-Game_"_s));
+    const QDir install(root.filePath(force ? u"explicit/game"_s : u"library/100-Test-Game_"_s));
     QString target = force ? u"  "_s + install.path() + u"  "_s : QString();
     target.replace(u'/', u'\\');
     if (blockedMarker) {
@@ -876,6 +898,11 @@ void PluginTests::depotKeyRetry()
     QVERIFY2(again.ok, qPrintable(again.error));
     QCOMPARE(downloadCount, downloads + 1);
     QCOMPARE(requests.count(u"https://keys.invalid/depotkeys.json"_s), keyRequests);
+    QVERIFY(writeFile(QDir(again.installPath), launchMarkerName, R"({"appid":"999"})"));
+    const auto conflict = run();
+    QVERIFY(!conflict.ok);
+    QVERIFY(conflict.error.contains(u"another game"_s));
+    QCOMPARE(downloadCount, downloads + 1);
 }
 
 void PluginTests::ownedDownloadValidation_data()
@@ -1627,7 +1654,10 @@ void PluginTests::pluginLaunchOptionsDiscoverAndCache()
     QVERIFY(plugin.launchOptions(local).isEmpty());
     QCOMPARE(readFile(root, launchMarkerName), QByteArray("{invalid json"));
 
-    const QJsonObject stale{{u"id"_s, u"old"_s}, {u"path"_s, root.filePath(u"old.exe"_s)}};
+    QTemporaryDir original;
+    QVERIFY(original.isValid());
+    QVERIFY(writeFile(QDir(original.path()), u"old.exe"_s));
+    const QJsonObject stale{{u"id"_s, u"old"_s}, {u"path"_s, original.filePath(u"old.exe"_s)}};
     const QJsonObject marker{{u"unrelated"_s, 42}, {u"launchOptions"_s, QJsonArray{stale}}};
     QVERIFY(writeFile(root, launchMarkerName, QJsonDocument(marker).toJson()));
     QVERIFY(writeFile(root, u"bin/Game.exe"_s));

@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -136,7 +137,12 @@ def download_depotkeys_db(cache: Path) -> dict[str, Any]:
     if cache.is_file() and cache.stat().st_size > 1_000_000:
         age_h = (time.time() - cache.stat().st_mtime) / 3600
         if age_h < 24:
-            return json.loads(cache.read_text(encoding="utf-8"))
+            try:
+                cached = json.loads(cache.read_bytes())
+                if isinstance(cached, dict) and cached:
+                    return cached
+            except (OSError, ValueError):
+                pass
     last_err = ""
     for url in DEPOTKEYS_URLS:
         try:
@@ -144,8 +150,18 @@ def download_depotkeys_db(cache: Path) -> dict[str, Any]:
             if status != 200 or len(body) < 1_000_000:
                 last_err = f"{url} status={status} size={len(body)}"
                 continue
-            cache.write_bytes(body)
-            return json.loads(body.decode("utf-8", errors="replace"))
+            data = json.loads(body)
+            if not isinstance(data, dict) or not data:
+                raise ValueError("Invalid depot database")
+            with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
+                pending = Path(tmp.name)
+                try:
+                    tmp.write(body)
+                    tmp.close()
+                    pending.replace(cache)
+                finally:
+                    pending.unlink(missing_ok=True)
+            return data
         except Exception as exc:
             last_err = str(exc)
     raise RuntimeError(f"Could not download depotkeys DB: {last_err}")
@@ -440,6 +456,10 @@ def build_catalog(
                 upload_date=upload,
                 manifest_source=source,
             )
+            if prev and not upload:
+                for key in ("uploadDate", "version", "dateKind"):
+                    if key in prev:
+                        entry[key] = prev[key]
             by_appid[appid] = entry
             if verbose and done % 2000 == 0:
                 elapsed = time.monotonic() - t0

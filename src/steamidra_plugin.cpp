@@ -467,6 +467,17 @@ QStringList markerArguments(const QJsonArray& args)
     return arguments;
 }
 
+bool insideInstall(const QString& markerPath, const QString& path)
+{
+    const QString root = QFileInfo(markerPath).dir().canonicalPath();
+    const QString target = QFileInfo(path).canonicalFilePath();
+    if (root.isEmpty() || target.isEmpty() || !QDir::isAbsolutePath(path))
+        return false;
+    const QString relative = QDir(root).relativeFilePath(target);
+    return QDir::isRelativePath(relative) && relative != QStringLiteral("..")
+           && !relative.startsWith(QStringLiteral("../"));
+}
+
 std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSourceOnly)
 {
     QFile marker(markerPath);
@@ -479,10 +490,11 @@ std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSour
     const QString path = launch.value(QStringLiteral("path")).toString();
     const QFileInfo executable(path);
     if (executable.fileName().compare(QStringLiteral("cmd.exe"), Qt::CaseInsensitive) == 0
-        || !executable.isFile())
+        || !executable.isFile() || !insideInstall(markerPath, path))
         return std::nullopt;
 
-    return executableLaunch(path, launch.value(QStringLiteral("workingDirectory")).toString(),
+    const QString work = launch.value(QStringLiteral("workingDirectory")).toString();
+    return executableLaunch(path, insideInstall(markerPath, work) ? work : QString(),
                             markerArguments(launch.value(QStringLiteral("arguments")).toArray()));
 }
 
@@ -546,8 +558,10 @@ QVector<GameLaunchOption> cachedLaunchOptions(const QString& markerPath)
     for (const auto& value : options) {
         if (!value.isObject())
             continue;
-        const auto opt = parseLaunchOption(value.toObject());
-        if (QFileInfo(opt.executable).isFile())
+        auto opt = parseLaunchOption(value.toObject());
+        if (QFileInfo(opt.workingDirectory).isDir() && !insideInstall(markerPath, opt.workingDirectory))
+            opt.workingDirectory.clear();
+        if (QFileInfo(opt.executable).isFile() && insideInstall(markerPath, opt.executable))
             out.append(opt);
     }
     return out;
