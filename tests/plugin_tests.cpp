@@ -1114,8 +1114,12 @@ void PluginTests::catalogDetailAfterSearch()
     QVERIFY(writeFile(root, u"games-manifest-catalog.json"_s,
                       R"({"games":[{"id":"steam-100","steamAppId":"100","title":"Fixture","version":"test-build","hasManifest":true}]})"));
     SteamidraPlugin plugin(root.path(), {}, root.filePath(u"settings.json"_s));
+    plugin.resetCatalogCache();
     const auto hits = plugin.search(u"Fixture"_s);
     QCOMPARE(hits.size(), 1);
+    const auto numeric = plugin.search(u"100"_s);
+    QCOMPARE(numeric.size(), 1);
+    QCOMPARE(numeric.first().version, u"test-build"_s);
     const auto entry = plugin.entryById(hits.first().id);
     QVERIFY(entry.has_value());
     QCOMPARE(entry->version, u"test-build"_s);

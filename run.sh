@@ -24,9 +24,24 @@ DESTS=(
 )
 VER="$(python3 -c "import json; print(json.load(open('$BUNDLE/plugin.json'))['version'])" 2>/dev/null || echo "?")"
 for DEST in "${DESTS[@]}"; do
-  rm -rf "$DEST"
-  mkdir -p "$DEST"
-  cp -a "$BUNDLE/." "$DEST/"
+  mkdir -p "$(dirname "$DEST")"
+  stage="$(mktemp -d "${DEST}.install.XXXXXXXX")"
+  cp -a "$BUNDLE/." "$stage/new"
+  for name in settings.json games-manifest-catalog.json; do
+    if [[ -f "$DEST/$name" ]]; then
+      cp -a "$DEST/$name" "$stage/new/$name"
+    fi
+  done
+  if [[ -e "$DEST" || -L "$DEST" ]]; then
+    mv -T "$DEST" "$stage/old"
+  fi
+  if ! mv -T "$stage/new" "$DEST"; then
+    if [[ -e "$stage/old" || -L "$stage/old" ]]; then
+      mv -T "$stage/old" "$DEST"
+    fi
+    exit 1
+  fi
+  rm -rf "$stage"
   echo "Reinstalled steamidra v$VER -> $DEST"
 done
 if [[ -f "$BUILD/dist/steamidra.arach" ]]; then

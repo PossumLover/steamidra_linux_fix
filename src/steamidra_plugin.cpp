@@ -143,7 +143,7 @@ void SteamidraPlugin::resetCatalogCache()
     m_catalogLoadedAt = {};
     m_forceCatalogResync = true;
     m_catalog = QVector<arachnel::core::CatalogEntry>();
-    QFile::remove(catalogCachePath());
+    // Keep the last good file available until the forced refresh commits.
 }
 
 void SteamidraPlugin::releaseCatalogMemory() const
@@ -237,6 +237,11 @@ QVector<arachnel::core::CatalogEntry> SteamidraPlugin::search(const QString& que
         return {};
 
     if (QRegularExpression(QStringLiteral("^\\d+$")).match(q).hasMatch()) {
+        const auto cached = loadCatalogEntriesFromFile(catalogCachePath());
+        for (const auto& entry : cached) {
+            if (entry.steamAppId == q)
+                return {entry};
+        }
         const QJsonObject game = steamAppDetailsJson(q);
         if (!game.isEmpty())
             return {catalogEntryFromJson(game)};
