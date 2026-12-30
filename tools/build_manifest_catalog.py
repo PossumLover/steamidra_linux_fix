@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import email.utils
+import http.client
 import json
 import os
 import re
@@ -255,40 +256,41 @@ def fetch_hubcap_library(api_key: str, max_pages: int, page_size: int) -> list[d
     return entries
 
 
+def probe_request(url: str, method: str = "HEAD") -> tuple[int, str, bytes]:
+    for attempt in range(2):
+        try:
+            status, headers, body = http_request(url, method=method, timeout=10)
+        except (OSError, http.client.HTTPException):
+            status, headers, body = 0, {}, b""
+        if attempt or (status and status < 500):
+            break
+        time.sleep(0.25)
+    # Date is the response time, not the time the package changed.
+    modified = next((v for k, v in headers.items() if k.lower() == "last-modified"), "")
+    return status, parse_http_date(modified), body
+
+
 def probe_mh3_lua(appid: str) -> tuple[str, str]:
     url = MH3_LUA_URL.format(appid=appid)
-    status, headers, _ = http_request(url, method="HEAD", timeout=10)
-    if status != 200:
-        return "", ""
-    uploaded = parse_http_date(headers.get("Last-Modified", "")) or parse_http_date(
-        headers.get("Date", "")
-    )
-    return appid, uploaded
+    status, uploaded, _ = probe_request(url)
+    return (appid, uploaded) if status == 200 else ("", "")
 
 
 def probe_revobd_zip(appid: str) -> tuple[str, str]:
     url = REVOBD_ZIP_URL.format(appid=appid)
-    status, headers, _ = http_request(url, method="HEAD", timeout=10)
-    if status != 200:
-        return "", ""
-    uploaded = parse_http_date(headers.get("Last-Modified", "")) or parse_http_date(
-        headers.get("Date", "")
-    )
-    return appid, uploaded
+    status, uploaded, _ = probe_request(url)
+    return (appid, uploaded) if status == 200 else ("", "")
 
 
 def probe_oureveryday_lua(appid: str) -> tuple[str, str]:
     for template in OUREVERYDAY_LUA_URLS:
         url = template.format(appid=appid)
-        status, headers, body = http_request(url, method="GET", timeout=10)
+        status, uploaded, body = probe_request(url, "GET")
         if status != 200 or not body:
             continue
         text = body.decode("utf-8", errors="replace").lower()
         # Same bar as install: need setManifestid, not keys-only lua.
         if "addappid" in text and "setmanifestid" in text:
-            uploaded = parse_http_date(headers.get("Last-Modified", "")) or parse_http_date(
-                headers.get("Date", "")
-            )
             return appid, uploaded
     return "", ""
 
@@ -385,11 +387,11 @@ def build_catalog(
             print(f"  after Hubcap: {len(by_appid)}", file=sys.stderr)
 
     appids = list(depotkeys.keys())
-    if max_probe > 0:
-        appids = appids[:max_probe]
+    if incremental:
+        appids = [a for a in appids if a not in by_appid]
+    to_probe = appids[:max_probe] if max_probe > 0 else appids
 
     if incremental:
-        to_probe = [a for a in appids if a not in by_appid]
         if verbose:
             print(
                 f"Incremental: {len(existing)} known, probing {len(to_probe)} new "
@@ -397,7 +399,6 @@ def build_catalog(
                 file=sys.stderr,
             )
     else:
-        to_probe = [a for a in appids if a not in by_appid]
         if verbose:
             print(
                 f"Probing installable packages for {len(to_probe)} appids "
@@ -424,8 +425,7 @@ def build_catalog(
             prev = by_appid.get(appid)
             upload = weak_date
             if prev and prev.get("uploadDate") and prev.get("manifestSource") == "hubcap":
-                upload = prev["uploadDate"]
-                source = "hubcap"
+                continue
             entry = merge_entry(
                 {
                     "id": base.get("id") or f"steam-{appid}",

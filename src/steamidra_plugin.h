@@ -72,7 +72,6 @@ public:
 private:
     QString settingsPath() const;
     QString catalogCachePath() const;
-    void ensureCatalogSeeded() const;
 
     QString m_rootPath;
     InstallPipeline m_installPipeline;

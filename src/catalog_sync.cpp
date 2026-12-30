@@ -643,6 +643,8 @@ QVector<arachnel::core::CatalogEntry> loadCatalogEntriesFromFile(const QString& 
     return out;
 }
 
+static constexpr int kMinCatalogRows = 10;
+
 QString syncManifestCatalog(const PluginSettings& settings, const QString& cachePath, bool force)
 {
     QDir().mkpath(QFileInfo(cachePath).absolutePath());
@@ -663,10 +665,8 @@ QString syncManifestCatalog(const PluginSettings& settings, const QString& cache
                 count = root.value(QStringLiteral("entries")).toArray().size();
             }
         }
-        if (kind == QStringLiteral("installable-manifest") && count < 10000) {
-            QFile::remove(cachePath);
+        if (kind == QStringLiteral("installable-manifest") && count < kMinCatalogRows)
             force = true;
-        }
     }
 
     const qint64 ttl = catalogTtlSeconds(settings);
@@ -699,7 +699,7 @@ QString syncManifestCatalog(const PluginSettings& settings, const QString& cache
                     || !referenced.contains(appIds.at(i)))
                     ++kept;
             }
-            if (kept < 10)
+            if (kept < kMinCatalogRows)
                 return QFileInfo::exists(cachePath) ? cachePath : QString();
             if (!writeCatalogCacheRows(cachePath, kind, rows, appIds, referenced, kept))
                 return {};
@@ -714,7 +714,7 @@ QString syncManifestCatalog(const PluginSettings& settings, const QString& cache
         payload = QByteArray();
         games = parseCatalogPayload(doc);
     }
-    if (games.size() < 10)
+    if (games.size() < kMinCatalogRows)
         return QFileInfo::exists(cachePath) ? cachePath : QString();
     if (!writeCatalogCache(cachePath, kind, games))
         return {};
@@ -732,7 +732,7 @@ QByteArray catalogSourceDescriptorJson(const PluginSettings& settings)
              QJsonArray{QStringLiteral("entries"), QStringLiteral("games"),
                         QStringLiteral("downloads")});
     o.insert(QStringLiteral("ttlSeconds"), static_cast<double>(catalogTtlSeconds(settings)));
-    o.insert(QStringLiteral("minRows"), 10);
+    o.insert(QStringLiteral("minRows"), kMinCatalogRows);
     o.insert(QStringLiteral("parallel"), true);
     o.insert(QStringLiteral("userAgent"), QStringLiteral("Arachnel-SteaMidra/0.4"));
     return QJsonDocument(o).toJson(QJsonDocument::Compact);

@@ -141,19 +141,14 @@ void SteamidraPlugin::resetCatalogCache()
     m_catalogLoaded = false;
     m_catalogLoadedAt = {};
     m_forceCatalogResync = true;
-    // Avoid CatalogEntry::~ across DSO when the host interposes a different SDK layout.
-    if (!m_catalog.isEmpty()) {
-        auto* abandoned = new QVector<arachnel::core::CatalogEntry>();
-        m_catalog.swap(*abandoned);
-    }
+    m_catalog = QVector<arachnel::core::CatalogEntry>();
     QFile::remove(catalogCachePath());
 }
 
 void SteamidraPlugin::releaseCatalogMemory() const
 {
     QMutexLocker lock(&m_catalogMutex);
-    m_catalog.clear();
-    m_catalog.squeeze();
+    m_catalog = QVector<arachnel::core::CatalogEntry>();
     m_catalogLoaded = false;
     m_catalogLoadedAt = {};
 }
@@ -195,7 +190,7 @@ QByteArray SteamidraPlugin::catalogSourceJson() const
     return catalogSourceDescriptorJson(loadPluginSettings(settingsPath()));
 }
 
-void SteamidraPlugin::ensureCatalogSeeded() const
+QVector<arachnel::core::CatalogEntry> SteamidraPlugin::catalog() const
 {
     constexpr qint64 kMemoryTtlMs = 60 * 1000;
     {
@@ -203,7 +198,7 @@ void SteamidraPlugin::ensureCatalogSeeded() const
         if (m_catalogLoaded && !m_catalog.isEmpty() && !m_forceCatalogResync
             && m_catalogLoadedAt.isValid()
             && m_catalogLoadedAt.msecsTo(QDateTime::currentDateTimeUtc()) < kMemoryTtlMs)
-            return;
+            return m_catalog;
     }
 
     const QString localCache = catalogCachePath();
@@ -231,12 +226,6 @@ void SteamidraPlugin::ensureCatalogSeeded() const
         m_catalogLoaded = true;
         m_catalogLoadedAt = QDateTime::currentDateTimeUtc();
     }
-}
-
-QVector<arachnel::core::CatalogEntry> SteamidraPlugin::catalog() const
-{
-    ensureCatalogSeeded();
-    QMutexLocker lock(&m_catalogMutex);
     return m_catalog;
 }
 
@@ -253,17 +242,15 @@ QVector<arachnel::core::CatalogEntry> SteamidraPlugin::search(const QString& que
         return {};
     }
 
-    ensureCatalogSeeded();
+    // Keep an implicitly shared snapshot even if another search releases the cache.
+    const auto entries = catalog();
     QVector<arachnel::core::CatalogEntry> out;
-    {
-        QMutexLocker lock(&m_catalogMutex);
-        const QString ql = q.toLower();
-        for (const auto& e : m_catalog) {
-            if (e.title.toLower().contains(ql) || e.steamAppId == q)
-                out.append(e);
-            if (out.size() >= 80)
-                break;
-        }
+    const QString ql = q.toLower();
+    for (const auto& e : entries) {
+        if (e.title.toLower().contains(ql) || e.steamAppId == q)
+            out.append(e);
+        if (out.size() >= 80)
+            break;
     }
     releaseCatalogMemory();
     return out;

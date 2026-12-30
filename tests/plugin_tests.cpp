@@ -1,3 +1,4 @@
+#include "catalog_sync.h"
 #include "download_workers.h"
 #include "install_pipeline_internal.h"
 #include "online_fix_embed.h"
@@ -154,6 +155,27 @@ class PluginTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void smallCatalogSurvivesOfflineRefresh()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PluginSettings settings;
+        settings.manifestCatalogUrl = u"invalid://offline"_s;
+        QJsonArray entries;
+        for (int i = 0; i < 10; ++i)
+            entries.append(QJsonObject{{u"steamAppId"_s, QString::number(i + 1)}});
+        const auto cache = QJsonDocument(QJsonObject{
+            {u"catalogKind"_s, u"installable-manifest"_s}, {u"count"_s, 10},
+            {u"entries"_s, entries}}).toJson();
+        QVERIFY(writeFile(QDir(dir.path()), u"cache.json"_s, cache));
+        const auto path = dir.filePath(u"cache.json"_s);
+        QCOMPARE(syncManifestCatalog(settings, path, false), path);
+        QCOMPARE(syncManifestCatalog(settings, path, true), path);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), cache);
+    }
+
 #if defined(Q_OS_LINUX)
     void workersFollowDiskType()
     {
