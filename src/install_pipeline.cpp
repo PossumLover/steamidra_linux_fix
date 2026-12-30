@@ -1,4 +1,5 @@
 #include "install_pipeline_internal.h"
+#include "install_files.h"
 #include "download_workers.h"
 
 #include "online_fix_embed.h"
@@ -73,32 +74,14 @@ bool steamLooksValid(const QString& path)
 
 bool extractZipToDir(const QString& zipPath, const QString& destDir)
 {
-    QDir().mkpath(destDir);
-#if defined(Q_OS_WIN)
     QProcess p;
+#if defined(Q_OS_WIN)
     p.start(QStringLiteral("tar"),
             {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), destDir});
-    if (!p.waitForFinished(600000) || p.exitCode() != 0) {
-        // Fallback: PowerShell
-        QProcess ps;
-        const QString cmd = QStringLiteral(
-            "Expand-Archive -LiteralPath '%1' -DestinationPath '%2' -Force")
-                                .arg(zipPath, destDir);
-        ps.start(QStringLiteral("powershell"),
-                 {QStringLiteral("-NoProfile"), QStringLiteral("-Command"), cmd});
-        return ps.waitForFinished(600000) && ps.exitCode() == 0;
-    }
-    return true;
 #else
-    QProcess p;
-    p.start(QStringLiteral("unzip"), {QStringLiteral("-o"), zipPath, QStringLiteral("-d"), destDir});
-    if (p.waitForFinished(600000) && p.exitCode() == 0)
-        return true;
-    QProcess tar;
-    tar.start(QStringLiteral("tar"),
-              {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), destDir});
-    return tar.waitForFinished(600000) && tar.exitCode() == 0;
+    p.start(QStringLiteral("unzip"), {QStringLiteral("-oq"), zipPath, QStringLiteral("-d"), destDir});
 #endif
+    return p.waitForFinished(600000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
 }
 
 LuaParsed parseLua(const QString& text)
@@ -1994,6 +1977,68 @@ QString findSteamPath(const PluginSettings& settings)
     return {};
 }
 
+namespace {
+
+bool validAddonTarget(const QDir& root, const QString& relative)
+{
+    if (!isInventoryPath(relative) || relative.startsWith(QStringLiteral(".arachnel-"), Qt::CaseInsensitive))
+        return false;
+    QString path = root.absolutePath();
+    for (const auto& part : relative.split(QLatin1Char('/'))) {
+        path += QLatin1Char('/') + part;
+        if (isLinkOrReparsePoint(QFileInfo(path)))
+            return false;
+    }
+    return safeInstallFile(QFileInfo(path));
+}
+
+bool installStagedAddon(const QString& zipPath, const QDir& root)
+{
+    QTemporaryDir staging(root.absoluteFilePath(QStringLiteral(".arachnel-addon-XXXXXX")));
+    if (!staging.isValid())
+        return false;
+    const QDir files(staging.filePath(QStringLiteral("files")));
+    if (!files.mkpath(QStringLiteral(".")) || !extractZipToDir(QFileInfo(zipPath).absoluteFilePath(), files.path()))
+        return false;
+    QStringList paths;
+    QDirIterator it(files.path(), QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString relative = files.relativeFilePath(it.next());
+        if (isLinkOrReparsePoint(it.fileInfo()))
+            return false;
+        if (it.fileInfo().isDir())
+            continue;
+        if (!it.fileInfo().isFile() || !validAddonTarget(root, relative))
+            return false;
+        paths.append(relative);
+    }
+
+    // Keep backups until every replacement has succeeded.
+    QVector<QPair<QString, QString>> applied;
+    for (const auto& relative : paths) {
+        const QString dest = root.absoluteFilePath(relative);
+        const QString backup = QFileInfo::exists(dest)
+            ? staging.filePath(QString::number(applied.size())) : QString();
+        if (!QDir().mkpath(QFileInfo(dest).absolutePath())
+            || (!backup.isEmpty() && !QFile::copy(dest, backup))
+            || !copyInstallFile(files.filePath(relative), dest))
+            break;
+        applied.append({dest, backup});
+    }
+    if (applied.size() == paths.size())
+        return !paths.isEmpty();
+    for (auto i = applied.crbegin(); i != applied.crend(); ++i) {
+        if (!(i->second.isEmpty() ? QFile::remove(i->first) : copyInstallFile(i->second, i->first)))
+            staging.setAutoRemove(false);
+    }
+    if (!staging.autoRemove())
+        qWarning() << "Add-on rollback incomplete; backups retained in" << staging.path();
+    return false;
+}
+
+} // namespace
+
 bool installAddonZip(const QString& zipPath, const QString& destPath, QString* errorOut)
 {
     if (!QFileInfo::exists(zipPath)) {
@@ -2001,13 +2046,13 @@ bool installAddonZip(const QString& zipPath, const QString& destPath, QString* e
             *errorOut = QStringLiteral("Add-on archive not found");
         return false;
     }
-    if (!QDir(destPath).exists()) {
+    if (destPath.trimmed().isEmpty() || !QDir(destPath).exists()) {
         if (errorOut)
             *errorOut = QStringLiteral("Game install path missing");
         return false;
     }
     if (zipPath.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive)) {
-        if (!extractZipToDir(zipPath, destPath)) {
+        if (!installStagedAddon(zipPath, QDir(destPath))) {
             if (errorOut)
                 *errorOut = QStringLiteral("Failed to extract add-on zip");
             return false;
@@ -2015,18 +2060,8 @@ bool installAddonZip(const QString& zipPath, const QString& destPath, QString* e
         return true;
     }
     const QString destFile = destPath + QLatin1Char('/') + QFileInfo(zipPath).fileName();
-    if (QFileInfo(zipPath).isFile() && QFileInfo(zipPath) == QFileInfo(destFile))
-        return true;
-    QFile source(zipPath);
-    QSaveFile output(destFile);
-    bool ok = QFileInfo(zipPath).isFile() && !isLinkOrReparsePoint(QFileInfo(destFile))
-              && source.open(QIODevice::ReadOnly) && output.open(QIODevice::WriteOnly);
-    while (ok && !source.atEnd()) {
-        const auto chunk = source.read(256 * 1024);
-        ok = !chunk.isEmpty() && output.write(chunk) == chunk.size();
-    }
-    if (!ok || source.error() != QFileDevice::NoError || source.pos() != source.size()
-        || !output.commit()) {
+    if (!validAddonTarget(QDir(destPath), QFileInfo(zipPath).fileName())
+        || !copyInstallFile(zipPath, destFile)) {
         if (errorOut)
             *errorOut = QStringLiteral("Failed to copy add-on file");
         return false;
@@ -2168,11 +2203,8 @@ void writeInstallMarker(const QString& installPath, const QString& appid, const 
     }
     // The game files are in place either way, so a failed write does not fail the install;
     // launch falls back to resolving the executable again. Say so in the log.
-    const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Indented);
-    if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate) || marker.write(bytes) != bytes.size()
-        || !marker.flush())
-        qWarning().noquote() << "[steamidra] cannot write install marker" << marker.fileName()
-                             << marker.errorString();
+    if (!saveInstallMarker(marker.fileName(), payload))
+        qWarning().noquote() << "[steamidra] cannot write install marker" << marker.fileName();
 }
 
 } // namespace
@@ -2245,11 +2277,15 @@ InstallPipelineResult runInstallPipeline(
                                    app, previous, pending))
             throw std::runtime_error("Invalid or conflicting install inventory");
         QFile marker(destination.filePath(QStringLiteral(".arachnel-steamidra")));
+        if (isLinkOrReparsePoint(QFileInfo(marker)))
+            throw std::runtime_error("Unsafe install marker");
         if (QFileInfo(marker).isFile()) {
             if (!marker.open(QIODevice::ReadOnly))
                 throw std::runtime_error("Cannot read install marker");
-            const QString owner = QJsonDocument::fromJson(marker.readAll()).object()
-                                      .value(QStringLiteral("appid")).toVariant().toString();
+            const auto document = QJsonDocument::fromJson(marker.readAll());
+            if (!document.isObject() || marker.error() != QFileDevice::NoError)
+                throw std::runtime_error("Invalid install marker");
+            const QString owner = document.object().value(QStringLiteral("appid")).toVariant().toString();
             marker.close();
             if (!owner.isEmpty() && owner != app)
                 throw std::runtime_error("Install folder belongs to another game");

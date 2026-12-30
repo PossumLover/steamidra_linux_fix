@@ -1,4 +1,5 @@
 #include "steamidra_plugin.h"
+#include "install_files.h"
 
 #include "catalog_sync.h"
 #include "install_pipeline.h"
@@ -422,7 +423,7 @@ QString launchMarkerPath(const QString& installPath)
 
 QJsonObject readLaunchMarker(QFile& marker)
 {
-    if (!marker.exists() || !marker.open(QIODevice::ReadOnly))
+    if (!safeInstallFile(QFileInfo(marker)) || !marker.open(QIODevice::ReadOnly))
         return {};
     const QJsonObject payload = QJsonDocument::fromJson(marker.readAll()).object();
     marker.close();
@@ -431,8 +432,7 @@ QJsonObject readLaunchMarker(QFile& marker)
 
 void writeLaunchMarker(QFile& marker, const QJsonObject& payload)
 {
-    if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+    saveInstallMarker(marker.fileName(), payload);
 }
 
 LaunchInfo executableLaunch(const QString& path, const QString& workingDirectory,
@@ -467,17 +467,6 @@ QStringList markerArguments(const QJsonArray& args)
     return arguments;
 }
 
-bool insideInstall(const QString& markerPath, const QString& path)
-{
-    const QString root = QFileInfo(markerPath).dir().canonicalPath();
-    const QString target = QFileInfo(path).canonicalFilePath();
-    if (root.isEmpty() || target.isEmpty() || !QDir::isAbsolutePath(path))
-        return false;
-    const QString relative = QDir(root).relativeFilePath(target);
-    return QDir::isRelativePath(relative) && relative != QStringLiteral("..")
-           && !relative.startsWith(QStringLiteral("../"));
-}
-
 std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSourceOnly)
 {
     QFile marker(markerPath);
@@ -490,11 +479,11 @@ std::optional<LaunchInfo> markerLaunch(const QString& markerPath, bool steamSour
     const QString path = launch.value(QStringLiteral("path")).toString();
     const QFileInfo executable(path);
     if (executable.fileName().compare(QStringLiteral("cmd.exe"), Qt::CaseInsensitive) == 0
-        || !executable.isFile() || !insideInstall(markerPath, path))
+        || !executable.isFile() || !insideInstall(QFileInfo(markerPath).absolutePath(), path))
         return std::nullopt;
 
     const QString work = launch.value(QStringLiteral("workingDirectory")).toString();
-    return executableLaunch(path, insideInstall(markerPath, work) ? work : QString(),
+    return executableLaunch(path, insideInstall(QFileInfo(markerPath).absolutePath(), work) ? work : QString(),
                             markerArguments(launch.value(QStringLiteral("arguments")).toArray()));
 }
 
@@ -559,9 +548,10 @@ QVector<GameLaunchOption> cachedLaunchOptions(const QString& markerPath)
         if (!value.isObject())
             continue;
         auto opt = parseLaunchOption(value.toObject());
-        if (QFileInfo(opt.workingDirectory).isDir() && !insideInstall(markerPath, opt.workingDirectory))
+        const auto root = QFileInfo(markerPath).absolutePath();
+        if (!insideInstall(root, opt.workingDirectory))
             opt.workingDirectory.clear();
-        if (QFileInfo(opt.executable).isFile() && insideInstall(markerPath, opt.executable))
+        if (QFileInfo(opt.executable).isFile() && insideInstall(root, opt.executable))
             out.append(opt);
     }
     return out;

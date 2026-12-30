@@ -1,4 +1,5 @@
 #include "steam_launch_internal.h"
+#include "install_files.h"
 
 #include "online_fix_embed.h"
 
@@ -31,7 +32,7 @@ QString resolveUnderInstall(const QString& installPath, const QString& relative)
         return {};
 
     const QString direct = QFileInfo(QDir(installPath).filePath(rel)).absoluteFilePath();
-    if (QFileInfo::exists(direct) && QFileInfo(direct).isFile())
+    if (QFileInfo(direct).isFile() && insideInstall(installPath, direct))
         return direct;
 
     const QString needle = QFileInfo(rel).fileName().toLower();
@@ -49,7 +50,7 @@ QString resolveUnderInstall(const QString& installPath, const QString& relative)
     QDirIterator it(installPath, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
-        if (it.fileName().toLower() != needle)
+        if (it.fileName().toLower() != needle || !insideInstall(installPath, it.fileInfo().absoluteFilePath()))
             continue;
         ++hits;
         const QString abs = it.fileInfo().absoluteFilePath();
@@ -196,7 +197,7 @@ ResolvedLaunchExe launchFromSteamApp(const QString& installPath, const QJsonObje
     if (!relWork.trimmed().isEmpty()) {
         const QString workAbs =
             QFileInfo(QDir(installPath).filePath(normalizeRelPath(relWork))).absoluteFilePath();
-        if (QDir(workAbs).exists())
+        if (QDir(workAbs).exists() && insideInstall(installPath, workAbs))
             out.workingDirectory = workAbs;
     }
     if (out.workingDirectory.isEmpty())
@@ -227,7 +228,7 @@ ResolvedLaunchExe resolveInstallLaunch(const QString& installPath, const QString
     }
 
     const QString path = findLaunchExeHeuristic(installPath);
-    if (path.isEmpty() || isBannedLaunchExeName(QFileInfo(path).fileName()))
+    if (!insideInstall(installPath, path) || isBannedLaunchExeName(QFileInfo(path).fileName()))
         return {};
     out.path = path;
     out.workingDirectory = QFileInfo(path).absolutePath();
@@ -275,7 +276,7 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
                 }
                 if (absExe.isEmpty())
                     absExe = resolveUnderInstall(installPath, relExe);
-                if (absExe.isEmpty() || !QFileInfo::exists(absExe))
+                if (absExe.isEmpty())
                     continue;
 
                 SteamLaunchOption opt;
@@ -286,7 +287,7 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
                 if (!relWork.trimmed().isEmpty()) {
                     const QString workAbs =
                         QFileInfo(QDir(installPath).filePath(normalizeRelPath(relWork))).absoluteFilePath();
-                    if (QDir(workAbs).exists())
+                    if (QDir(workAbs).exists() && insideInstall(installPath, workAbs))
                         opt.workingDirectory = workAbs;
                 }
                 if (opt.workingDirectory.isEmpty())
@@ -340,7 +341,7 @@ QVector<SteamLaunchOption> collectLaunchOptions(const QString& installPath, cons
     }
 
     const QString path = findLaunchExeHeuristic(installPath);
-    if (!path.isEmpty() && !isBannedLaunchExeName(QFileInfo(path).fileName())) {
+    if (insideInstall(installPath, path) && !isBannedLaunchExeName(QFileInfo(path).fileName())) {
         SteamLaunchOption opt;
         opt.id = QStringLiteral("default");
         opt.title = QFileInfo(path).completeBaseName();

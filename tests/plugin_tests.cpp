@@ -155,6 +155,59 @@ class PluginTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void stagedAddonReplacement()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QDir root(temp.path());
+        QVERIFY(writeFile(root, u"game/mod.dat"_s, "old"));
+        // Stored ZIP containing mod.dat and bin/test.dat.
+        const auto zip = QByteArray::fromBase64(
+            "UEsDBBQAAAAAAPKDnV1FRONrAwAAAAMAAAAHAAAAbW9kLmRhdG5ld1BLAwQUAAAAAADyg51dwkEkNQMA"
+            "AAADAAAADAAAAGJpbi90ZXN0LmRhdGFiY1BLAQIUABQAAAAAAPKDnV1FRONrAwAAAAMAAAAHAAAAAAAA"
+            "AAAAAACAAQAAAABtb2QuZGF0UEsBAhQAFAAAAAAA8oOdXcJBJDUDAAAAAwAAAAwAAAAAAAAAAAAAAIAB"
+            "KAAAAGJpbi90ZXN0LmRhdFBLBQYAAAAAAgACAG8AAABVAAAAAAA=");
+        auto corrupt = zip;
+        corrupt.replace("abc", "xyz"); // second member fails CRC after the first is extracted
+        const auto install = [&] {
+            return installAddonZip(root.filePath(u"mod.zip"_s), root.filePath(u"game"_s), nullptr);
+        };
+        QVERIFY(writeFile(root, u"mod.zip"_s, corrupt));
+        QVERIFY(!install());
+        QCOMPARE(readFile(root, u"game/mod.dat"_s), QByteArray("old"));
+        QVERIFY(writeFile(root, u"mod.zip"_s, zip));
+        QVERIFY(install());
+        QCOMPARE(readFile(root, u"game/mod.dat"_s), QByteArray("new"));
+        QCOMPARE(readFile(root, u"game/bin/test.dat"_s), QByteArray("abc"));
+    }
+
+    void electronLaunchKeepsUserFiles()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QDir root(temp.path());
+        QVERIFY(writeFile(root, u"LICENSE.electron.txt"_s));
+        QVERIFY(writeFile(root, u"winmm.dll"_s, "mod"));
+        repairOnlineFixBeforeLaunch(root.path(), u"100"_s, {});
+        QCOMPARE(readFile(root, u"winmm.dll"_s), QByteArray("mod"));
+    }
+
+    void launchStaysInsideInstall()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QDir root(temp.path());
+        QVERIFY(root.mkdir(u"game"_s));
+        QVERIFY(writeFile(root, u"outside.exe"_s));
+        const auto steam = [](const QString&, int, const auto&, QString*) {
+            const QJsonObject launch{{u"0"_s, launchEntry(u"../outside.exe"_s)}};
+            return steamInfo({{u"config"_s, QJsonObject{{u"launch"_s, launch}}}});
+        };
+        const auto game = root.filePath(u"game"_s);
+        QVERIFY(resolveInstallLaunch(game, u"100"_s, steam).path.isEmpty());
+        QVERIFY(collectLaunchOptions(game, u"100"_s, steam).isEmpty());
+    }
+
     void standaloneAddonReplacement()
     {
         QTemporaryDir temp;

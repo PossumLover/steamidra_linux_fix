@@ -1,4 +1,5 @@
 #include "online_fix_embed.h"
+#include "install_files.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -168,10 +169,7 @@ QString kitDir(const QString& pluginRoot, const QJsonObject& settings)
 
 bool copyFileBestEffort(const QString& src, const QString& dst)
 {
-    if (!QFileInfo::exists(src))
-        return false;
-    QFile::remove(dst);
-    return QFile::copy(src, dst);
+    return copyInstallFile(src, dst);
 }
 
 void writeEpicFixIni(const QString& path)
@@ -967,21 +965,6 @@ bool rewriteSteamworksJsInitAppId(const QString& installPath, const QString& rea
     return true;
 }
 
-void stripSteamFixOverlay(const QString& target)
-{
-    for (const QString& name :
-         {QStringLiteral("winmm.dll"), QStringLiteral("winmm.txt"), QStringLiteral("dlllist.txt"),
-          QStringLiteral("SteamFix64.dll"), QStringLiteral("SteamFix32.dll"),
-          QStringLiteral("SteamFix.ini"), QStringLiteral("OnlineFix64.dll"),
-          QStringLiteral("OnlineFix.dll"), QStringLiteral("OnlineFix.ini"),
-          QStringLiteral("SteamOverlay64.dll"), QStringLiteral("SteamOverlay32.dll"),
-          QStringLiteral("StubDRM64.dll"), QStringLiteral("StubDRM32.dll"),
-          QStringLiteral("EpicFix64.dll"), QStringLiteral("EpicFix.ini"),
-          QStringLiteral("cmd.exe")}) {
-        QFile::remove(target + QLatin1Char('/') + name);
-    }
-}
-
 /** EpicFix lives in FreeTP windows kit; OF.me linux kit keeps it as sibling windows/. */
 QString resolveEpicFixDir(const QString& kit, const QString& pluginRoot)
 {
@@ -1200,12 +1183,13 @@ void installEpicFix(const QString& target, const QString& epicKit)
     writeEpicFixIni(target + QStringLiteral("/EpicFix.ini"));
 }
 
-void installX86OnlineFix(const QString& target, const X86OnlineFixResolved& kit)
+bool installX86OnlineFix(const QString& target, const X86OnlineFixResolved& kit)
 {
     // Galaxy Burger / Unity x86 OF.me: winmm loads OnlineFix.dll (+ SteamOverlay32).
     const QString fixName = QFileInfo(kit.onlineFix).fileName();
-    copyFileBestEffort(kit.onlineFix, target + QLatin1Char('/') + fixName);
-    copyFileBestEffort(kit.winmm32, target + QStringLiteral("/winmm.dll"));
+    if (!copyInstallFile(kit.onlineFix, target + QLatin1Char('/') + fixName)
+        || !copyInstallFile(kit.winmm32, target + QStringLiteral("/winmm.dll")))
+        return false;
     if (!kit.overlay32.isEmpty())
         copyFileBestEffort(kit.overlay32, target + QStringLiteral("/SteamOverlay32.dll"));
     if (!kit.stub32.isEmpty())
@@ -1213,7 +1197,8 @@ void installX86OnlineFix(const QString& target, const X86OnlineFixResolved& kit)
     plantValveOverlayAlias(target, true);
     writeDllListTxt(target + QStringLiteral("/dlllist.txt"),
                     installedDlls(target, {QStringLiteral("SteamOverlay32.dll"), fixName,
-                                           QStringLiteral("StubDRM32.dll")}));
+                                            QStringLiteral("StubDRM32.dll")}));
+    return true;
 }
 
 QString installX64OnlineFixPayload(const QString& target, const QString& kit)
@@ -1276,9 +1261,10 @@ QString embedOnlineFixTarget(const QString& target, const QString& appid, const 
     stripWrongArchOverlay(target, want32);
     ensureClassicSteamApi(target);
 
-    if (want32)
-        installX86OnlineFix(target, x86Kit);
-    else
+    if (want32) {
+        if (!installX86OnlineFix(target, x86Kit))
+            return QStringLiteral("Failed to copy required 32-bit overlay files");
+    } else
         installX64OnlineFixExtras(target, kit, installPath, epicKit);
     writeSteamAppIdFile(target, fakeAppId);
     return {};
@@ -1306,12 +1292,14 @@ QString embedSteamFixTarget(const QString& target, const QString& appid, const Q
     ensureClassicSteamApi(target);
 
     if (want32) {
-        copyFileBestEffort(x86Kit.steamFix32, target + QStringLiteral("/SteamFix32.dll"));
-        copyFileBestEffort(x86Kit.winmm32, target + QStringLiteral("/winmm.dll"));
+        if (!copyInstallFile(x86Kit.steamFix32, target + QStringLiteral("/SteamFix32.dll"))
+            || !copyInstallFile(x86Kit.winmm32, target + QStringLiteral("/winmm.dll")))
+            return QStringLiteral("Failed to copy required 32-bit overlay files");
         writeWinmmTxt(target + QStringLiteral("/winmm.txt"), false, true);
     } else {
-        copyFileBestEffort(steamFix64, target + QStringLiteral("/SteamFix64.dll"));
-        copyFileBestEffort(winmm64, target + QStringLiteral("/winmm.dll"));
+        if (!copyInstallFile(steamFix64, target + QStringLiteral("/SteamFix64.dll"))
+            || !copyInstallFile(winmm64, target + QStringLiteral("/winmm.dll")))
+            return QStringLiteral("Failed to copy required 64-bit overlay files");
         writeWinmmTxt(target + QStringLiteral("/winmm.txt"), !epicKit.isEmpty(), false);
     }
     writeSteamAppIdFile(target);
@@ -1326,7 +1314,7 @@ QString embedSteamFixTarget(const QString& target, const QString& appid, const Q
 
 QJsonObject readInstallMarker(QFile& marker)
 {
-    if (!marker.exists() || !marker.open(QIODevice::ReadOnly))
+    if (!safeInstallFile(QFileInfo(marker)) || !marker.open(QIODevice::ReadOnly))
         return {};
     const QJsonObject payload = QJsonDocument::fromJson(marker.readAll()).object();
     marker.close();
@@ -1335,10 +1323,7 @@ QJsonObject readInstallMarker(QFile& marker)
 
 bool writeInstallMarker(QFile& marker, const QJsonObject& payload)
 {
-    if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        return false;
-    marker.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
-    return true;
+    return saveInstallMarker(marker.fileName(), payload);
 }
 
 void recordOnlineFixEmbed(const QString& installPath, KitFlavor flavor, const OnlineFixResult& result)
@@ -1482,14 +1467,9 @@ void repairOnlineFixBeforeLaunch(const QString& installPath, const QString& appi
     if (installPath.isEmpty() || !QDir(installPath).exists())
         return;
 
-    if (isElectronInstall(installPath)) {
-        writeSteamAppIdFile(installPath);
-        for (const QString& target : findOverlayTargets(installPath))
-            stripSteamFixOverlay(target);
-        stripSteamFixOverlay(installPath);
-        seedSteamFixRegistry(appid);
+    // Electron games can ship their own files under the same names as overlay files.
+    if (isElectronInstall(installPath))
         return;
-    }
 
     seedSteamFixRegistry(appid);
     const QString kit = kitDir(pluginRoot, {});
