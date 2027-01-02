@@ -67,6 +67,7 @@ add_library(steamidra_plugin SHARED
     src/online_fix_embed.cpp
     src/steam_launch.cpp
     src/install_pipeline.cpp
+    src/manifest_probe.cpp
 )
 
 target_include_directories(steamidra_plugin PRIVATE src)
@@ -189,6 +190,7 @@ add_executable(plugin_tests
     src/online_fix_embed.cpp
     src/steam_launch.cpp
     src/install_pipeline.cpp
+    src/manifest_probe.cpp
     tests/plugin_tests.cpp
 )
 set_target_properties(plugin_tests PROPERTIES AUTOMOC ON)

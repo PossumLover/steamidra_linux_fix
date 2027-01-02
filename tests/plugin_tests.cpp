@@ -1,6 +1,7 @@
 #include "catalog_sync.h"
 #include "download_workers.h"
 #include "install_pipeline_internal.h"
+#include "manifest_probe.h"
 #include "online_fix_embed.h"
 #include "steam_launch_internal.h"
 #include "steamidra_plugin.h"
@@ -147,6 +148,67 @@ QJsonObject launchEntry(const QString& exe, const QString& type = {}, const QStr
 {
     return {{u"executable"_s, exe}, {u"type"_s, type},
             {u"config"_s, QJsonObject{{u"oslist"_s, os}}}};
+}
+
+void putLe16(QByteArray& out, quint16 value)
+{
+    out.append(char(value & 0xff));
+    out.append(char((value >> 8) & 0xff));
+}
+
+void putLe32(QByteArray& out, quint32 value)
+{
+    putLe16(out, quint16(value & 0xffff));
+    putLe16(out, quint16((value >> 16) & 0xffff));
+}
+
+// Stored ZIP local file header; enough for manifest_probe's header walk.
+QByteArray localZipEntry(const QByteArray& name, const QByteArray& data = {})
+{
+    QByteArray out;
+    putLe32(out, 0x04034b50u);
+    putLe16(out, 20);
+    putLe16(out, 0);
+    putLe16(out, 0); // stored
+    putLe16(out, 0);
+    putLe16(out, 0);
+    putLe32(out, 0);
+    putLe32(out, quint32(data.size()));
+    putLe32(out, quint32(data.size()));
+    putLe16(out, quint16(name.size()));
+    putLe16(out, 0);
+    out.append(name);
+    out.append(data);
+    return out;
+}
+
+QByteArray probeManifestZip(const QList<QByteArray>& names)
+{
+    QByteArray zip;
+    for (const QByteArray& name : names)
+        zip.append(localZipEntry(name));
+    // Real relay packages end with the central directory / EOCD record.
+    putLe32(zip, 0x02014b50u);
+    return zip;
+}
+
+void writeProbeMarker(const QDir& root, const QJsonObject& manifests,
+                      const QString& appId = u"100"_s)
+{
+    const QJsonObject payload{{u"appid"_s, appId}, {u"manifests"_s, manifests}};
+    writeFile(root, u".arachnel-steamidra"_s, QJsonDocument(payload).toJson());
+}
+
+QByteArray probeRequest(const QDir& root, const QString& appId = u"100"_s)
+{
+    return QJsonDocument(QJsonObject{{u"appId"_s, appId},
+                                     {u"installPath"_s, root.path()}})
+        .toJson(QJsonDocument::Compact);
+}
+
+QString probeResult(const QByteArray& response)
+{
+    return QJsonDocument::fromJson(response).object().value(u"result"_s).toString();
 }
 
 } // namespace
@@ -338,6 +400,8 @@ private slots:
     void depotkitStopsBeforeDownload();
     void depotkitDownloadResult_data();
     void depotkitDownloadResult();
+    void manifestProbeOutcomes();
+    void manifestProbeMarkerFailures();
 };
 
 void PluginTests::otherOsCleanup()
@@ -2050,6 +2114,130 @@ void PluginTests::depotkitDownloadResult()
     }
     QCOMPARE(actualError, error);
     QVERIFY(inventory.isEmpty());
+}
+
+void PluginTests::manifestProbeOutcomes()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    writeProbeMarker(root, QJsonObject{{u"1203621"_s, u"111"_s},
+                                       {u"2815512"_s, u"222"_s},
+                                       {u"4951850"_s, u"555"_s}});
+
+    PluginSettings settings;
+    settings.relayBaseUrl = u"https://relay.example"_s;
+    settings.relayClientToken = u"secret"_s;
+    const QByteArray request = probeRequest(root);
+
+    QString fetchedUrl;
+    QMap<QString, QString> fetchedHeaders;
+    int fetches = 0;
+    auto getWith = [&](const QByteArray& body, const QString& error = {}) -> ManifestProbeGet {
+        return ManifestProbeGet([&, body, error](const QString& url, int,
+                                                 const QMap<QString, QString>& headers,
+                                                 QString* errorOut) {
+            ++fetches;
+            fetchedUrl = url;
+            fetchedHeaders = headers;
+            if (errorOut)
+                *errorOut = error;
+            return body;
+        });
+    };
+
+    const QByteArray newer = probeManifestZip({"manifests/1203621_999.manifest",
+                                              "2815512_222.manifest",
+                                              "4951850_555.manifest",
+                                              "999999_1.manifest"});
+    QJsonObject result =
+        QJsonDocument::fromJson(probeUpdateJson(settings, request, getWith(newer))).object();
+    QCOMPARE(result.value(u"result"_s).toString(), u"update"_s);
+    QCOMPARE(result.value(u"changedDepots"_s).toArray(), QJsonArray{u"1203621"_s});
+    QCOMPARE(result.value(u"installed"_s).toObject().value(u"1203621"_s).toString(), u"111"_s);
+    QCOMPARE(result.value(u"remote"_s).toObject().value(u"1203621"_s).toString(), u"999"_s);
+    QCOMPARE(fetchedUrl, u"https://relay.example/v1/download/100?file_type=manifest"_s);
+    QCOMPARE(fetchedHeaders.value(u"Accept"_s), u"*/*"_s);
+    QCOMPARE(fetchedHeaders.value(u"X-Arachnel-Token"_s), u"secret"_s);
+    QCOMPARE(fetches, 1);
+
+    // A failed fetch is an error, never an update.
+    result = QJsonDocument::fromJson(
+                 probeUpdateJson(settings, request, getWith({}, u"network down"_s)))
+                 .object();
+    QCOMPARE(result.value(u"result"_s).toString(), u"error"_s);
+    QVERIFY(result.value(u"reason"_s).toString().contains(u"network down"_s));
+
+    // Malformed ZIP and conflicting duplicate depots are errors.
+    QCOMPARE(probeResult(probeUpdateJson(settings, request, getWith("not a zip"))), u"error"_s);
+    QByteArray duplicate = localZipEntry("1203621_1.manifest")
+                           + localZipEntry("1203621_2.manifest");
+    QCOMPARE(probeResult(probeUpdateJson(settings, request, getWith(duplicate))), u"error"_s);
+    QByteArray garbage = localZipEntry("1203621_999.manifest") + "garbage";
+    QCOMPARE(probeResult(probeUpdateJson(settings, request, getWith(garbage))), u"error"_s);
+
+    // Same manifests are up to date, including when the remote has extra depots.
+    const QByteArray same = probeManifestZip({"1203621_111.manifest",
+                                              "2815512_222.manifest",
+                                              "4951850_555.manifest",
+                                              "999999_1.manifest"});
+    QCOMPARE(probeResult(probeUpdateJson(settings, request, getWith(same))), u"up_to_date"_s);
+
+    // No depot in common is not evidence of either outcome.
+    const QByteArray disjoint = probeManifestZip({"999999_1.manifest"});
+    QCOMPARE(probeResult(probeUpdateJson(settings, request, getWith(disjoint))), u"unknown"_s);
+
+    // Missing relay configuration is an error before any HTTP request.
+    PluginSettings noRelay = settings;
+    noRelay.relayBaseUrl.clear();
+    const int before = fetches;
+    QCOMPARE(probeResult(probeUpdateJson(noRelay, request, getWith(same))), u"error"_s);
+    QCOMPARE(fetches, before);
+}
+
+void PluginTests::manifestProbeMarkerFailures()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QDir root(temp.path());
+    PluginSettings settings;
+    settings.relayBaseUrl = u"https://relay.example"_s;
+    int fetches = 0;
+    const ManifestProbeGet get = [&](const QString&, int, const QMap<QString, QString>&, QString*) {
+        ++fetches;
+        return probeManifestZip({"1203621_111.manifest"});
+    };
+
+    // Missing marker: unknown, without contacting the network.
+    QCOMPARE(probeResult(probeUpdateJson(settings, probeRequest(root), get)), u"unknown"_s);
+    QCOMPARE(fetches, 0);
+
+    writeFile(root, u".arachnel-steamidra"_s, "not json");
+    QCOMPARE(probeResult(probeUpdateJson(settings, probeRequest(root), get)), u"unknown"_s);
+
+    writeProbeMarker(root, QJsonObject{{u"1203621"_s, u"111"_s}}, u"999"_s);
+    QCOMPARE(probeResult(probeUpdateJson(settings, probeRequest(root), get)), u"unknown"_s);
+
+    writeProbeMarker(root, QJsonObject{{u"1203621"_s, u"not-a-number"_s}});
+    QCOMPARE(probeResult(probeUpdateJson(settings, probeRequest(root), get)), u"unknown"_s);
+
+    writeProbeMarker(root, QJsonObject{{u"not-a-depot"_s, u"111"_s}});
+    QCOMPARE(probeResult(probeUpdateJson(settings, probeRequest(root), get)), u"unknown"_s);
+
+    writeProbeMarker(root, QJsonObject{});
+    QCOMPARE(probeResult(probeUpdateJson(settings, probeRequest(root), get)), u"unknown"_s);
+    QCOMPARE(fetches, 0);
+
+    // The request itself must be well formed.
+    QCOMPARE(probeResult(probeUpdateJson(settings, "not json", get)), u"error"_s);
+    QCOMPARE(probeResult(probeUpdateJson(
+                             settings,
+                             QJsonDocument(QJsonObject{{u"appId"_s, u"abc"_s},
+                                                       {u"installPath"_s, root.path()}})
+                                 .toJson(),
+                             get)),
+             u"error"_s);
+    QCOMPARE(fetches, 0);
 }
 
 QTEST_GUILESS_MAIN(PluginTests)

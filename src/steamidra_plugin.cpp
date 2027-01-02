@@ -3,6 +3,7 @@
 
 #include "catalog_sync.h"
 #include "install_pipeline.h"
+#include "manifest_probe.h"
 #include "online_fix_embed.h"
 #include "plugin_settings.h"
 #include "steam_launch.h"
@@ -189,6 +190,11 @@ QByteArray SteamidraPlugin::catalogJsonUtf8() const
 QByteArray SteamidraPlugin::catalogSourceJson() const
 {
     return catalogSourceDescriptorJson(loadPluginSettings(settingsPath()));
+}
+
+QByteArray SteamidraPlugin::probeUpdateJson(const QByteArray& requestJson) const
+{
+    return steamidra::probeUpdateJson(loadPluginSettings(settingsPath()), requestJson);
 }
 
 QVector<arachnel::core::CatalogEntry> SteamidraPlugin::catalog() const

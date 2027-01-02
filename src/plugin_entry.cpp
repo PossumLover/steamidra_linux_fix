@@ -121,4 +121,36 @@ ARACHNEL_PLUGIN_EXPORT void arachnel_plugin_source_free(char* p)
     std::free(p);
 }
 
+#ifndef ARACHNEL_PLUGIN_UPDATE_PROBE_EXT_VERSION
+#  define ARACHNEL_PLUGIN_UPDATE_PROBE_EXT_VERSION 1
+#endif
+
+// ---- Optional installed-update probe extension (ext version 1) ------------------------------
+// Additive on purpose: apiVersion stays 4. Older hosts never look these exports up; older SDK
+// checkouts still compile because the declarations live here as well as in plugin_api.h.
+
+ARACHNEL_PLUGIN_EXPORT int arachnel_plugin_update_probe_ext_version()
+{
+    return 1;
+}
+
+ARACHNEL_PLUGIN_EXPORT int arachnel_plugin_probe_update(arachnel::core::ISourcePlugin* plugin,
+                                                         const char* request_json,
+                                                         size_t request_len, char** out_json,
+                                                         size_t* out_len)
+{
+    if (!plugin || !request_json || !out_json || !out_len)
+        return -1;
+    *out_json = nullptr;
+    *out_len = 0;
+    auto* steam = dynamic_cast<steamidra::SteamidraPlugin*>(plugin);
+    if (!steam)
+        return -1;
+    const QByteArray bytes = steam->probeUpdateJson(
+        QByteArray(request_json, static_cast<qsizetype>(request_len)));
+    if (bytes.isEmpty())
+        return -3;
+    return copyOut(bytes, out_json, out_len);
+}
+
 } // extern "C"

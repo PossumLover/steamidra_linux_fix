@@ -67,6 +67,9 @@ public:
     /** Catalog-source extension: descriptor for the host-driven sync (empty if no URL). */
     QByteArray catalogSourceJson() const;
 
+    /** Installed-update probe extension: compare marker manifests with relay package. */
+    QByteArray probeUpdateJson(const QByteArray& requestJson) const;
+
     void releaseCatalogMemory() const;
 
 private:
